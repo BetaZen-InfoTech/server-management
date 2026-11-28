@@ -52,6 +52,28 @@ WORK_ROOT="${BZ_BACKUP_WORK_DIR:-/var/backups/bzpanel/work}"
 LOCAL_DIR_DEFAULT="/var/backups/bzpanel"
 LOG_TAG="bzpanel-backup"
 
+# Prefer pigz (parallel gzip) for the heavy tars. A plain single-threaded gzip
+# over a large /home pins ONE core for the whole run — on a migrated box that
+# surfaced as a ~1h25m CPU spike at ~09:00 local time that froze an IST-facing
+# fleet (the service is Nice=10 + best-effort IO prio 7, but one saturated core
+# for over an hour + no swap still starved everything). pigz spreads the work
+# across all cores so the spike is far SHORTER, and its output is standard gzip
+# — restore (`tar xz`) is unchanged. Falls back to gzip when pigz is absent, in
+# which case `--use-compress-program=gzip` is byte-for-byte the old `tar -czf`.
+GZIP_PROG="$(command -v pigz 2>/dev/null || command -v gzip 2>/dev/null || echo gzip)"
+
+# Junk that must never be re-archived into a DR bundle, even though it lives
+# under /home: a leftover migration tarball (`/home/migration.tar` — often tens
+# of GB of already-compressed data that doubled the bundle size and filled the
+# disk mid-backup → "No space left on device"), any DR bundle a prior run or an
+# operator dropped there, and the panel's soft-delete graveyard dirs.
+HOME_TAR_EXCLUDES=(
+  --exclude='home/migration.tar'
+  --exclude='home/*/migration.tar'
+  --exclude='*.tar.gz.enc'
+  --exclude='*/.deleted-*'
+)
+
 DRY_RUN=0
 ENCRYPT_OVERRIDE=""      # "" = use config, 0 = force off
 KEEP_OVERRIDE=""
@@ -209,7 +231,8 @@ capture_dir "$ENV_FILE" "secrets/.env"
 # 3. hosted sites + owned-domain mail (/home/<owner>/mail/... lives here)
 # ----------------------------------------------------------------------------
 mkdir -p "$STAGE/home"
-if tar -czf "$STAGE/home/home.tar.gz" -C / home 2>/dev/null; then
+if tar --use-compress-program="$GZIP_PROG" "${HOME_TAR_EXCLUDES[@]}" \
+       -cf "$STAGE/home/home.tar.gz" -C / home 2>/dev/null; then
   have_any=1; log "captured /home"
 else
   warn "tar /home reported errors (continuing — partial archive kept)"
@@ -363,7 +386,10 @@ log "wrote manifest (server_ip=${SERVER_IP:-unknown})"
 # ----------------------------------------------------------------------------
 RAW_BUNDLE="$WORK_ROOT/${BUNDLE_BASE}.tar.gz"
 log "bundling → $(basename "$RAW_BUNDLE")"
-tar -czf "$RAW_BUNDLE" -C "$WORK_ROOT" "$BUNDLE_BASE"
+# pigz (parallel) keeps this second pass — over the already-compressed staging
+# tree — from pinning a single core too. Same gzip format, so restore is
+# unchanged; gzip fallback == the old `tar -czf`.
+tar --use-compress-program="$GZIP_PROG" -cf "$RAW_BUNDLE" -C "$WORK_ROOT" "$BUNDLE_BASE"
 
 if [ "$ENCRYPT" = "1" ]; then
   FINAL="$LOCAL_DIR/${BUNDLE_BASE}.tar.gz.enc"

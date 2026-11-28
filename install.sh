@@ -353,21 +353,35 @@ fi
 log "Python runtime + venv installed"
 
 # -----------------------------------------------------------------------------
-# Swap file — small VPS images (1–2 GB RAM) OOM during `go build` and
-# `turbo build`. Create a 2 GB swapfile if none exists and total memory is
-# under 4 GB. Skips silently on systems with swap already configured.
+# Swap file — a safety cushion for EVERY box, not just tiny ones. Small VPS
+# images (1–2 GB RAM) OOM during `go build` / `turbo build`; but even a large
+# box with NO swap can hard-freeze under a memory+IO spike (the nightly
+# whole-server DR backup peaking several GB, dozens of node apps) because the
+# kernel has nowhere to spill and stalls every process — this bit a 31 GB box
+# that the old `< 4 GB` gate skipped, so it ran swapless and froze each morning
+# during the backup. Now: if there is NO swap at all, create a swapfile sized to
+# min(RAM, 8 GB) with a 2 GB floor. Skips silently when swap already exists.
 # -----------------------------------------------------------------------------
 _total_mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
 _have_swap=$(swapon --show=NAME --noheadings 2>/dev/null | head -1)
-if [ -z "$_have_swap" ] && [ "${_total_mem_mb:-0}" -lt 4096 ]; then
-    log "Low memory detected (${_total_mem_mb} MB) and no swap — creating 2G swapfile..."
-    if ! fallocate -l 2G /swapfile >> "$LOG_FILE" 2>&1; then
-        dd if=/dev/zero of=/swapfile bs=1M count=2048 >> "$LOG_FILE" 2>&1 || true
+if [ -z "$_have_swap" ]; then
+    # Cushion size: min(total RAM, 8192 MB), floored at 2048 MB.
+    _swap_mb=${_total_mem_mb:-2048}
+    [ "$_swap_mb" -gt 8192 ] && _swap_mb=8192
+    [ "$_swap_mb" -lt 2048 ] && _swap_mb=2048
+    log "No swap configured — creating ${_swap_mb}M swapfile (safety cushion against OOM-freeze)..."
+    if ! fallocate -l "${_swap_mb}M" /swapfile >> "$LOG_FILE" 2>&1; then
+        dd if=/dev/zero of=/swapfile bs=1M count="$_swap_mb" >> "$LOG_FILE" 2>&1 || true
     fi
     chmod 600 /swapfile
     mkswap /swapfile >> "$LOG_FILE" 2>&1 || true
     swapon /swapfile >> "$LOG_FILE" 2>&1 || true
     grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    # Keep swap as a last-resort cushion, not a routine spill target, so a box
+    # with plenty of RAM doesn't page needlessly (low swappiness).
+    sysctl -w vm.swappiness=10 >> "$LOG_FILE" 2>&1 || true
+    grep -q 'vm.swappiness' /etc/sysctl.d/99-bzpanel-swap.conf 2>/dev/null || \
+        echo 'vm.swappiness=10' > /etc/sysctl.d/99-bzpanel-swap.conf
     log "Swap enabled: $(swapon --show=NAME,SIZE --noheadings | head -1)"
 fi
 

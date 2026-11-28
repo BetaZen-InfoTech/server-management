@@ -9512,9 +9512,31 @@ const (
 	// not silently granted) — and a project dir lives under its user's home, so
 	// it is reachable. Single-quote-escaped against odd path characters. WHM
 	// tsc --noEmit green. Not live until a full frontend build (served from disk).
+	// v3.1.292 — FIX: nightly DR backup no longer pins one core for an hour and
+	// the box no longer freezes under it. Diagnosed live on the migrated 31 GB
+	// Hostinger box (189.72.154.9): a daily ~09:00 IST CPU spike + freeze was the
+	// whole-server backup (bzpanel-backup, OnCalendar 03:17 UTC) single-threaded
+	// `tar -czf` over ~130 GB of /home — which included a 61 GB leftover
+	// `/home/migration.tar` — and the box had ZERO swap (the old install.sh swap
+	// gate only fired under 4 GB RAM), so the memory+IO spike had no cushion and
+	// stalled every process.
+	//   - scripts/bzpanel-backup.sh: both heavy tars now run through pigz
+	//     (parallel gzip; already installed) via --use-compress-program, so the
+	//     spike is spread across cores and far shorter. Output stays standard
+	//     gzip → restore (`tar xz`) is unchanged; gzip fallback is byte-identical
+	//     to the old `tar -czf`. The /home capture now excludes leftover
+	//     migration tarballs, stray DR bundles (*.tar.gz.enc) and .deleted-*
+	//     graveyards so junk can't bloat the bundle / fill the disk mid-run.
+	//   - install.sh: ensure a swap cushion on EVERY box (not just <4 GB RAM) —
+	//     create a min(RAM,8 GB)/floor-2 GB swapfile when none exists, vm.swappiness=10.
+	// Operator still runs (I'm gated from prod writes): delete /home/migration.tar,
+	// add swap now, move the backup OnCalendar off IST-peak, and restart the
+	// crash-looping sp-proj-bizenly-platform-dev-web-workstation app (its own
+	// `TypeError …'bind'` loop — not a panel bug). Both scripts `bash -n` clean;
+	// server build + go vet green. Not live until bzpanel deploy (ships scripts).
 	Major = 3
 	Minor = 1
-	Patch = 291
+	Patch = 292
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The
