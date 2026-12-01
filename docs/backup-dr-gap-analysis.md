@@ -11,6 +11,46 @@ with all old-server-IP references rewritten to the new server IP?
 
 ---
 
+## 0. ⚠️ VERIFICATION UPDATE — 2026-07-01 (supersedes the analysis below)
+
+**Every gap in this document has since been implemented and verified in the working tree
+(v3.1.113 "Real disaster recovery", carried through v3.1.122).** The sections below are the
+ORIGINAL pre-implementation gap analysis, kept for history. Current status:
+
+| # | Capability | Original | **Now (verified by code read)** | Evidence |
+|---|-----------|----------|-------------------------------|----------|
+| 1 | DNS IP rewrite incl. AAAA + mail | 🟡 Partial | ✅ **Done** | `config_service.go:1534-1663` (AAAA old-IPv6 inference + PowerDNS/Mongo rewrite), `:1722-1728` (pure-ftpd `ForcePassiveIP` + service bounce), boundary-aware SPF match |
+| 2 | Backup → Google Drive, restore → new bPanel | 🔴 Absent | ✅ **Done** | `scripts/bzpanel-backup.sh` (rclone: gdrive/s3/b2) + `scripts/bzpanel-restore.sh` (`--rclone` pull → full restore → auto `reassign-ip` from manifest) |
+| 3 | Backup → FTP, restore ← FTP | 🟡 Limited | ✅ **Done** | In-panel `transferAllToRemote` now ships ALL archives (`backup_service.go:289`); DR `BZ_BACKUP_FTP_URL` |
+| 4 | Backup → S3, restore | 🔴 Fake | ✅ **Done** | `transferAllToS3` via rclone (`backup_service.go:301-323`, `agent.UploadViaRclone`) |
+| 5 | Local backup + restore | 🟢 Works | ✅ **Fixed** | `restoreFull` reinstates all components (`backup_service.go:389-407`) |
+
+**Whole-server DR (new):** `scripts/bzpanel-backup.sh` captures the whole `serverpanel` Mongo DB +
+app Mongo DBs + `.env` + `/home` + `mysqldump --all-databases` + mail (`/var/mail/vhosts`,
+`/var/vmail`, `/etc/dovecot/users`, `99-panel.conf`) + `/etc/opendkim` + PowerDNS
+`pdns.sqlite3`+conf + whole `/etc/letsencrypt` + pure-ftpd cert + nginx/php/postfix/roundcube/
+phpmyadmin/pure-ftpd configs + PM2 dump + `sp-app-*.service` units. AES-256-CBC encrypted, shipped
+via rclone/FTP, retained by count/age, with a `manifest.json` recording the old IP.
+`scripts/bzpanel-restore.sh` is the exact inverse and finishes by running `bzpanel reassign-ip`.
+
+**In-panel `/backups` fixes verified:** per-domain "database" backup now dumps real MySQL/Mongo DBs
+from `ColDatabases` (`backup_service.go:677-701`); email backup is path-preserving
+(`agent/backup.go:34-47`); encryption via openssl AES-256-CBC (`agent/backup.go:88-98`); scheduler
+calls `bzpanel backup-run <id>` (`backup_service.go:546`, `cmd/bzpanel/main.go:139`); retention
+enforced (`RunScheduled` → `enforceRetention`); cron line removed on delete (`:563`).
+
+**Install wiring verified:** `install.sh:1670-1698` symlinks `bzpanel-backup`/`bzpanel-restore`
+into `/usr/local/bin`, seeds `/etc/bzpanel/backup.conf`, installs the systemd unit, and runs
+`systemctl enable --now bzpanel-backup.timer` (daily 03:17 + jitter, `Persistent=true`).
+
+> **Caveat:** the above was verified by **reading the current code**, not by running a live
+> backup→restore end-to-end. Before relying on it for a real disaster, run one full cycle on the
+> prod-clone box (`89.116.34.207` / `195.35.7.64`): `bzpanel-backup --dry-run`, then a real backup,
+> then `bzpanel-restore --bundle …` on a throwaway box and confirm the panel + a hosted site + a
+> mailbox come back.
+
+---
+
 ## 1. Executive summary
 
 The panel has a **per-domain** backup feature (one website at a time) and a **purpose-built

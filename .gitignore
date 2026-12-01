@@ -97,3 +97,20 @@ docker-compose.override.yml
 # are all committed and shared via git
 # -----------------------------------------------------------------------------
 .claude/settings.local.json
+
+# Temporary SSH key for demo/testing — never commit
+_TempMyServer.pem
+*.pem
+
+# Stray Go binaries built into the backend/ root. The Makefile targets
+# backend/bin/ (already ignored above), but a plain `go build ./cmd/<x>` run
+# from backend/ drops the binary at the backend root — these are 18–34 MB build
+# artifacts and must never be committed.
+/backend/server
+/backend/agent
+/backend/seed
+/backend/bzpanel
+
+# Per-session scheduled-tasks lock — machine/session-local runtime state
+# (sessionId + pid), rewritten every session. Not shared state.
+.claude/scheduled_tasks.lock
