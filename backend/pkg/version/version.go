@@ -9534,9 +9534,35 @@ const (
 	// crash-looping sp-proj-bizenly-platform-dev-web-workstation app (its own
 	// `TypeError …'bind'` loop — not a panel bug). Both scripts `bash -n` clean;
 	// server build + go vet green. Not live until bzpanel deploy (ships scripts).
+	//
+	// v3.1.293 — FIX: a flaky auto-added www/cname alias can no longer fail the
+	// apex cert. Root-caused live on 189.72.154.9: "SSL eto time nichhe" was
+	// Let's Encrypt's mandatory multi-perspective validation timing out against
+	// the panel's SINGLE-IP authoritative nameserver (ns1 AND ns2 both resolve
+	// to 189.72.154.9; PowerDNS itself is healthy — 186 µs latency, ZERO udp
+	// drops, ~0.7 qps — so the loss is on the upstream path to that one IP, not
+	// local). The certbot log showed 552 "DNS problem: query timed out", the
+	// biggest single bucket being 130 on www.gsgs.easycrm4u.com. Because certbot
+	// validates every SAN in ONE atomic order, that one wobbly www alias — which
+	// the panel auto-adds as a best-effort nicety (ensureWWWAliases) — was
+	// failing the WHOLE cert, including the apex that would have validated,
+	// which then burned LE's 5-failed-auths/hour/host slots and cascaded the
+	// account into rateLimited.
+	//   - ensureWWWAliases now RETURNS the aliases it added (www./cname.).
+	//   - issueWithResilience gained an apex-only fallback: on any non-rate-limit
+	//     failure when best-effort aliases were auto-added, it strips them
+	//     (removeHosts) and retries with the apex alone — the apex already
+	//     preflighted as pointing here, so it issues even when www is flaky.
+	//     Rate-limits are still NEVER retried (another attempt deepens the
+	//     cooldown); operator-requested SANs are never stripped.
+	// Does NOT fix the apex-level timeouts (vghftf/pnlmatrix/mail.* — the pure
+	// single-IP-NS cases); the real remedy there is a SECONDARY nameserver on a
+	// different IP/network so LE's remote validators have a second path. New
+	// TestRemoveHosts; existing SSL tests + go vet + GOOS=linux server build
+	// green. Not live until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 292
+	Patch = 293
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

@@ -30,6 +30,43 @@ func TestMergeAlias(t *testing.T) {
 	}
 }
 
+// TestRemoveHosts pins the apex-only-fallback contract: the auto-added
+// best-effort aliases are stripped (case/space-insensitively) while every
+// operator-requested SAN survives, so a flaky www can't keep failing the apex
+// cert yet an explicit extra SAN is never silently dropped.
+func TestRemoveHosts(t *testing.T) {
+	cases := []struct {
+		name string
+		list []string
+		drop []string
+		want []string
+	}{
+		{"nil drop keeps all", []string{"www.example.com", "api.example.com"}, nil,
+			[]string{"www.example.com", "api.example.com"}},
+		{"drops the www alias, keeps operator SAN",
+			[]string{"www.example.com", "api.example.com"},
+			[]string{"www.example.com"},
+			[]string{"api.example.com"}},
+		{"drops www + cname, keeps rest",
+			[]string{"www.example.com", "cname.example.com", "shop.example.com"},
+			[]string{"www.example.com", "cname.example.com"},
+			[]string{"shop.example.com"}},
+		{"case/space-insensitive match",
+			[]string{" WWW.Example.com ", "keep.example.com"},
+			[]string{"www.example.com"},
+			[]string{"keep.example.com"}},
+		{"stripping everything yields empty, not nil-panic",
+			[]string{"www.example.com"},
+			[]string{"www.example.com"},
+			[]string{}},
+	}
+	for _, c := range cases {
+		if got := removeHosts(c.list, c.drop); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: removeHosts(%v, %v) = %v, want %v", c.name, c.list, c.drop, got, c.want)
+		}
+	}
+}
+
 // TestSSL_IssueRequest_BackcompatDefaults pins the wire-shape default
 // for IssueLetsEncryptRequest.Reissue. A legacy API client (or the
 // existing programmatic-issue handler that doesn't yet know about

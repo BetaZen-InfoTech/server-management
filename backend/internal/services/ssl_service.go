@@ -274,7 +274,15 @@ func (s *SSLService) preflightDNS(ctx context.Context, domain string) (resolvesP
 //     genuinely points at us we retry ONCE after a short pause. We never retry
 //     a rate-limit (that digs the hole deeper) and never retry a domain that
 //     doesn't resolve here (the failure isn't transient — it's config).
-func (s *SSLService) issueWithResilience(ctx context.Context, domain string, run func() error) error {
+//
+//  3. Apex-only fallback — when we auto-added best-effort www/cname aliases
+//     (autoAliases) and the order still failed on anything OTHER than a rate
+//     limit, we strip those aliases (via stripAliases, which mutates the SAN
+//     set the run closure reads) and try ONCE more with the apex alone. An
+//     atomic certbot order fails as a unit, so a single flaky alias must not be
+//     allowed to deny the apex its cert. We skip this on a rate-limit because
+//     another attempt only deepens the cooldown.
+func (s *SSLService) issueWithResilience(ctx context.Context, domain string, autoAliases []string, stripAliases func(), run func() error) error {
 	resolvesPublicly, pointsHere := s.preflightDNS(ctx, domain)
 	if !resolvesPublicly {
 		return fmt.Errorf("DNS not ready for %s — it does not resolve from public resolvers yet (A record missing or not propagated). Skipped to preserve the Let's Encrypt rate limit; retry once DNS propagates", domain)
@@ -287,6 +295,20 @@ func (s *SSLService) issueWithResilience(ctx context.Context, domain string, run
 
 	if pointsHere && isTransientValidationTimeout(err) && !isRateLimited(err) {
 		time.Sleep(12 * time.Second)
+		if err2 := run(); err2 == nil {
+			return nil
+		} else {
+			err = err2 // fall through to the apex-only fallback with the latest raw error
+		}
+	}
+
+	// A best-effort alias (www./cname.) must never block the apex cert. If one
+	// was auto-added and the failure isn't a rate-limit, drop the aliases and
+	// retry apex-only — the apex already preflighted as pointing here, so it
+	// validates on its own even when www is intermittently unreachable from
+	// Let's Encrypt's remote validators.
+	if len(autoAliases) > 0 && stripAliases != nil && !isRateLimited(err) {
+		stripAliases()
 		if err2 := run(); err2 == nil {
 			return nil
 		} else {
@@ -341,7 +363,7 @@ func (s *SSLService) IssueLetsEncrypt(ctx context.Context, req *models.IssueLets
 	// issue path (fresh, reissue, reuse-check) benefits. Aliases that don't
 	// resolve to this server are omitted (no whole-cert failure when www isn't
 	// configured, and CF-proxied names are left to the CF SSL path).
-	s.ensureWWWAliases(ctx, req)
+	autoAliases := s.ensureWWWAliases(ctx, req)
 
 	// Three certbot-invocation paths, picked by the (Reissue, cert-exists)
 	// pair:
@@ -385,7 +407,14 @@ func (s *SSLService) IssueLetsEncrypt(ctx context.Context, req *models.IssueLets
 		agent.LetsEncryptCertExists(req.Domain) &&
 		certCoversAll(req.Domain, append([]string{req.Domain}, req.AdditionalDomains...))
 	if !reuseExisting {
-		if err := s.issueWithResilience(ctx, req.Domain, runCertbot); err != nil {
+		// stripAliases drops the auto-added best-effort www/cname SANs so the
+		// apex-only fallback inside issueWithResilience can retry without them.
+		// runCertbot reads req.AdditionalDomains at call time, so mutating it
+		// here is what the re-run picks up.
+		stripAliases := func() {
+			req.AdditionalDomains = removeHosts(req.AdditionalDomains, autoAliases)
+		}
+		if err := s.issueWithResilience(ctx, req.Domain, autoAliases, stripAliases, runCertbot); err != nil {
 			return nil, err // already friendlied inside
 		}
 	}
@@ -879,10 +908,21 @@ func (s *SSLService) Reissue(ctx context.Context, domain string) (*models.SSLCer
 // failure when www isn't configured, and without fighting the Cloudflare SSL
 // path (a CF-proxied www resolves to CF, not this server, so it's skipped).
 // No-op for wildcard certs (their *.<d> SAN already covers www).
-func (s *SSLService) ensureWWWAliases(ctx context.Context, req *models.IssueLetsEncryptRequest) {
+//
+// Returns the aliases it actually added so the caller can treat them as
+// BEST-EFFORT: a www/cname SAN that passes this local-resolution pre-flight can
+// still time out at Let's Encrypt's remote multi-perspective validators (a
+// single-IP self-hosted nameserver occasionally drops one probe). Because
+// certbot validates every SAN in one atomic order, that flaky alias would
+// otherwise fail the WHOLE cert — including the apex that validated fine. The
+// caller uses this list to retry apex-only when that happens, so a wobbly www
+// never blocks HTTPS on the primary domain. (Seen live: www.gsgs.easycrm4u.com
+// timing out dragged down the apex gsgs.easycrm4u.com cert.)
+func (s *SSLService) ensureWWWAliases(ctx context.Context, req *models.IssueLetsEncryptRequest) []string {
 	if req == nil || req.Wildcard {
-		return
+		return nil
 	}
+	var added []string
 	for _, alias := range []string{"www." + req.Domain, "cname." + req.Domain} {
 		if strings.EqualFold(strings.TrimSpace(alias), strings.TrimSpace(req.Domain)) {
 			continue
@@ -899,8 +939,10 @@ func (s *SSLService) ensureWWWAliases(ctx context.Context, req *models.IssueLets
 		}
 		if _, pointsHere := s.preflightDNS(ctx, alias); pointsHere {
 			req.AdditionalDomains = mergeAlias(req.AdditionalDomains, alias)
+			added = append(added, alias)
 		}
 	}
+	return added
 }
 
 // mergeAlias appends `alias` to `list` unless an entry with the same
@@ -915,6 +957,29 @@ func mergeAlias(list []string, alias string) []string {
 		}
 	}
 	return append(list, alias)
+}
+
+// removeHosts returns a copy of list with every host in drop removed
+// (case-insensitive, whitespace-trimmed). Used by the apex-only fallback to
+// strip the auto-added www/cname aliases before retrying, so a flaky alias
+// can't keep failing the apex cert. Operator-requested SANs are untouched —
+// only the hosts ensureWWWAliases reported adding are dropped.
+func removeHosts(list, drop []string) []string {
+	if len(drop) == 0 {
+		return list
+	}
+	dropSet := make(map[string]struct{}, len(drop))
+	for _, d := range drop {
+		dropSet[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
+	}
+	out := make([]string, 0, len(list))
+	for _, e := range list {
+		if _, ok := dropSet[strings.ToLower(strings.TrimSpace(e))]; ok {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 func (s *SSLService) Revoke(ctx context.Context, domainName string) error {
