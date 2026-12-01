@@ -449,6 +449,7 @@ func main() {
 	webhookEPHandler := handlers.NewWebhookEndpointHandler(webhookService)
 	programmaticHandler := handlers.NewProgrammaticHandler(domainService, emailService, sslService, projectService, guestLinkService)
 	programmaticHandler.SetCloudflareService(cloudflareService)
+	programmaticHandler.SetDNSService(dnsService)
 	guestHandler := handlers.NewGuestHandler(guestLinkService, emailService, dnsService)
 	// Periodic sweep flips status=expired on API tokens past their expiry and
 	// used_expired on guest links past their redeem deadline / 30-min window.

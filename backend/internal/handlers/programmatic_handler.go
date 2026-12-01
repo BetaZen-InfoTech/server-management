@@ -27,6 +27,7 @@ type ProgrammaticHandler struct {
 	projects   *services.ProjectService
 	guest      *services.GuestLinkService
 	cloudflare *services.CloudflareService
+	dns        *services.DNSService
 }
 
 func NewProgrammaticHandler(d *services.DomainService, e *services.EmailService, s *services.SSLService, p *services.ProjectService, g *services.GuestLinkService) *ProgrammaticHandler {
@@ -37,6 +38,11 @@ func NewProgrammaticHandler(d *services.DomainService, e *services.EmailService,
 // expose connect + nameserver retrieval. Kept a setter so the constructor
 // signature stays stable.
 func (h *ProgrammaticHandler) SetCloudflareService(cf *services.CloudflareService) { h.cloudflare = cf }
+
+// SetDNSService wires the DNS service so the external API can list and manage a
+// domain's zone records (e.g. create a cname.<domain> alias). Kept a setter so
+// the constructor signature stays stable, matching SetCloudflareService.
+func (h *ProgrammaticHandler) SetDNSService(d *services.DNSService) { h.dns = d }
 
 // Domains -----------------------------------------------------------------
 
@@ -86,6 +92,63 @@ func (h *ProgrammaticHandler) EnableMail(c *fiber.Ctx) error {
 		return response.BadRequest(c, err.Error(), nil)
 	}
 	return response.SuccessMessage(c, "Mail enabled for "+dom.Domain, fiber.Map{"domain": dom.Domain, "mail": true})
+}
+
+// DNS ---------------------------------------------------------------------
+//
+// List and manage a domain's zone records programmatically. The common case
+// this unblocks: an integrator adds a domain via the API, then needs a
+// cname.<domain> alias record (the zone bootstrap seeds only the apex A + the
+// single www CNAME) so a subsequent SSL issue can cover it — previously only
+// doable from the panel UI. Per-domain ownership is enforced twice: by the
+// RequireDomainOwnership route gate AND by the service's own
+// assertCallerOwnsDomain, so a tenant token can only touch its own zones.
+
+// ListDNSRecords (GET /api/v1/external/dns/:domain, scope dns:read) returns the
+// live zone records for one of the caller's domains.
+func (h *ProgrammaticHandler) ListDNSRecords(c *fiber.Ctx) error {
+	if h.dns == nil {
+		return response.InternalError(c, "dns service unavailable")
+	}
+	records, err := h.dns.ListRecords(c.UserContext(), c.Params("domain"))
+	if err != nil {
+		return response.BadRequest(c, err.Error(), nil)
+	}
+	return response.Success(c, records)
+}
+
+// CreateDNSRecord (POST /api/v1/external/dns/:domain, scope dns:write) adds a
+// record to the caller's zone. Body is the same models.CreateRecordRequest the
+// panel uses, so e.g. {"type":"A","name":"cname","value":"<server-ip>"} or
+// {"type":"CNAME","name":"cname","value":"<domain>."} creates the cname alias.
+func (h *ProgrammaticHandler) CreateDNSRecord(c *fiber.Ctx) error {
+	if h.dns == nil {
+		return response.InternalError(c, "dns service unavailable")
+	}
+	var req models.CreateRecordRequest
+	if err := c.BodyParser(&req); err != nil {
+		return response.BadRequest(c, "Invalid request body", nil)
+	}
+	if errs := validator.Validate(req); errs != nil {
+		return response.BadRequest(c, "Validation failed", errs)
+	}
+	rec, err := h.dns.AddRecord(c.UserContext(), c.Params("domain"), &req)
+	if err != nil {
+		return response.BadRequest(c, err.Error(), nil)
+	}
+	return response.Created(c, rec)
+}
+
+// DeleteDNSRecord (DELETE /api/v1/external/dns/:domain/records/:id, scope
+// dns:write) removes a record by its id from the caller's zone.
+func (h *ProgrammaticHandler) DeleteDNSRecord(c *fiber.Ctx) error {
+	if h.dns == nil {
+		return response.InternalError(c, "dns service unavailable")
+	}
+	if err := h.dns.DeleteRecord(c.UserContext(), c.Params("domain"), c.Params("id")); err != nil {
+		return response.BadRequest(c, err.Error(), nil)
+	}
+	return response.SuccessMessage(c, "DNS record deleted", fiber.Map{"deleted": true})
 }
 
 // Cloudflare --------------------------------------------------------------

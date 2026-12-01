@@ -9560,9 +9560,40 @@ const (
 	// different IP/network so LE's remote validators have a second path. New
 	// TestRemoveHosts; existing SSL tests + go vet + GOOS=linux server build
 	// green. Not live until bzpanel deploy.
+	//
+	// v3.1.294 — FEATURE: DNS record management on the external programmatic API
+	// (/api/v1/external/dns/:domain). The zone bootstrap seeds only the apex A +
+	// the single www CNAME (the legacy flat cname.<apex> was dropped in
+	// v3.1.252), and the external API previously had NO DNS-record endpoint — so
+	// an integrator who added a domain via the API could not create a
+	// cname.<domain> alias record programmatically (only from the panel UI),
+	// which in turn meant a subsequent API SSL issue couldn't cover it. New
+	// endpoints, each per-domain-ownership gated (RequireDomainOwnership route
+	// gate AND the service's own assertCallerOwnsDomain — double-checked, same
+	// as SSL/Email):
+	//   - GET    /api/v1/external/dns/:domain            (scope dns:read)  list records
+	//   - POST   /api/v1/external/dns/:domain            (scope dns:write) add a record
+	//   - DELETE /api/v1/external/dns/:domain/records/:id (scope dns:write) delete one
+	// Body is the panel's models.CreateRecordRequest, so e.g.
+	// {"type":"A","name":"cname","value":"<server-ip>"} or
+	// {"type":"CNAME","name":"cname","value":"<domain>."} creates the alias.
+	// Adds scopes dns:read/dns:write to AllAPITokenScopes; ProgrammaticHandler
+	// gains a SetDNSService setter (constructor signature unchanged), wired in
+	// cmd/server/main.go. Thin wrapper over the existing DNSService.{List,Add,
+	// Delete}Record — behaviour/validation/tenant-scope identical to the panel.
+	// go vet + GOOS=linux server build green. Not live until bzpanel deploy.
+	//
+	// NOTE (not a code fix — infra): the live "SSL eto time nichhe" / erp-demo.
+	// easycrm4u.com ERR_CERT_COMMON_NAME_INVALID is the single-IP-NS limitation —
+	// ns1..ns4+dns1/dns2.betazeninfotech.com ALL resolve to the one IP
+	// 189.72.154.9, so LE's multi-perspective DNS validation intermittently
+	// times out (worst on the big 248-record easycrm4u.com zone) → failed-auth
+	// rate-limit → no cert → nginx serves the panel's own cert → CN mismatch.
+	// Durable remedy: put the affected zones on Cloudflare (as betazeninfotech.
+	// com already is) or stand up a real secondary NS on a different network.
 	Major = 3
 	Minor = 1
-	Patch = 293
+	Patch = 294
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

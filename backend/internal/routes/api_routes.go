@@ -76,6 +76,15 @@ func RegisterProgrammaticAPI(app *fiber.App, cfg *config.Config, db *mongo.Datab
 	domains.Get("/", middleware.RequireTokenScope("domain:read"), h.Programmatic.ListDomains)
 	domains.Post("/", middleware.RequireTokenScope("domain:write"), h.Programmatic.CreateDomain)
 
+	// DNS — list and manage a domain's zone records. RequireDomainOwnership
+	// gates the whole group (per-domain), matching SSL/Email; the service layer
+	// re-checks ownership too. This is what lets an integrator create a
+	// cname.<domain> alias record via the API so a later SSL issue covers it.
+	dns := root.Group("/dns/:domain", middleware.RequireDomainOwnership(db, "domain"))
+	dns.Get("/", middleware.RequireTokenScope("dns:read"), h.Programmatic.ListDNSRecords)
+	dns.Post("/", middleware.RequireTokenScope("dns:write"), h.Programmatic.CreateDNSRecord)
+	dns.Delete("/records/:id", middleware.RequireTokenScope("dns:write"), h.Programmatic.DeleteDNSRecord)
+
 	// Guest links — mint a one-time, 30-minute, browser-locked login URL
 	// scoped to a single domain (email + restricted DNS for main domains,
 	// email-only for subdomains). The end-user is redirected to the returned

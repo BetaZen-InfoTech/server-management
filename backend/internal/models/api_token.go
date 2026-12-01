@@ -99,6 +99,14 @@ type APITokenScope struct {
 var AllAPITokenScopes = []APITokenScope{
 	{Key: "domain:read", Label: "Read domains", Description: "List and inspect domains", Group: "Domain", Permission: "domain.view"},
 	{Key: "domain:write", Label: "Manage domains", Description: "Create, update, and delete domains", Group: "Domain", Permission: "domain.create"},
+	// DNS — list and manage a domain's zone records programmatically. This is
+	// what an integrator needs to create (for example) a cname.<domain> alias
+	// record via the API so a subsequent SSL issue covers it: the zone
+	// bootstrap only seeds the apex A + the single www CNAME, so any further
+	// record (cname.<domain>, verification TXT, a third-party CNAME) has to be
+	// added explicitly — previously only possible from the panel UI.
+	{Key: "dns:read", Label: "Read DNS records", Description: "List a domain's DNS zone records", Group: "DNS", Permission: "dns.view"},
+	{Key: "dns:write", Label: "Manage DNS records", Description: "Create and delete DNS records (e.g. a cname.<domain> alias)", Group: "DNS", Permission: "dns.manage"},
 	{Key: "email:read", Label: "Read mailboxes", Description: "List mailboxes, forwarders, and per-mailbox stats", Group: "Email", Permission: "email.view"},
 	{Key: "email:write", Label: "Manage mailboxes", Description: "Create or delete mailboxes and forwarders", Group: "Email", Permission: "email.manage"},
 	{Key: "email:webmail", Label: "Mint webmail links", Description: "Generate single-sign-on links to Roundcube", Group: "Email", Permission: "email.view"},
