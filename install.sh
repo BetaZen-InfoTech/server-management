@@ -400,6 +400,30 @@ fi
 # Create sites-available/enabled dirs if missing
 mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
 
+# Ensure nginx's temp/cache roots exist AND survive reboots. The serverpanel
+# vhost sets `client_body_temp_path /var/cache/nginx/client_temp;`, so if
+# /var/cache/nginx is missing `nginx -t` dies with
+#   mkdir() "/var/cache/nginx/client_temp" failed (No such file or directory)
+# which blocks EVERY reload and makes nginx fail to START after a reboot —
+# taking all sites down. A freshly migrated / re-imaged box routinely lands in
+# this state (the dir isn't carried over). The agent self-heals this on its own
+# reload path (ensureNginxTempDirs), but the CLI/boot paths don't — so we drop a
+# systemd-tmpfiles rule that recreates the roots early on every boot, before
+# nginx.service starts, and create them now for the running system.
+NGINX_USER="$(awk '/^[[:space:]]*user[[:space:]]/{print $2}' /etc/nginx/nginx.conf 2>/dev/null | head -1 | tr -d ';')"
+NGINX_USER="${NGINX_USER:-www-data}"
+cat > /etc/tmpfiles.d/bzpanel-nginx-cache.conf <<EOF
+# Managed by Betazen Server Panel installer — recreate nginx temp/cache roots on
+# every boot so a missing /var/cache/nginx can't break nginx -t / reload / boot.
+d /var/cache/nginx              0700 ${NGINX_USER} ${NGINX_USER} -
+d /var/cache/nginx/client_temp  0700 ${NGINX_USER} ${NGINX_USER} -
+d /var/cache/nginx/proxy_temp   0700 ${NGINX_USER} ${NGINX_USER} -
+d /var/cache/nginx/fastcgi_temp 0700 ${NGINX_USER} ${NGINX_USER} -
+d /var/cache/nginx/uwsgi_temp   0700 ${NGINX_USER} ${NGINX_USER} -
+d /var/cache/nginx/scgi_temp    0700 ${NGINX_USER} ${NGINX_USER} -
+EOF
+systemd-tmpfiles --create /etc/tmpfiles.d/bzpanel-nginx-cache.conf >> "$LOG_FILE" 2>&1 || true
+
 # Pre-create the branded error-page snippets + webroot so a vhost that
 # `include`s them never hits a missing file (which would fail `nginx -t` and
 # stop nginx). Empty files are valid nginx includes; the serverpanel binary

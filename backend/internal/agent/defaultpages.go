@@ -154,6 +154,18 @@ func EnsureDefaultWebAssets(ctx context.Context, logoDataURL string) error {
 		_ = os.Chmod(d, 0755) // www-data must traverse to read error pages
 	}
 
+	// Self-heal the nginx temp/cache roots on every boot. The serverpanel vhost
+	// sets client_body_temp_path /var/cache/nginx/client_temp; if that root is
+	// missing (routine on a migrated / re-imaged box, where it isn't carried
+	// over) `nginx -t` fails with mkdir()…failed and EVERY reload — plus the
+	// next nginx start after a reboot — breaks, taking all sites down. The agent
+	// reload path already recovers this reactively; doing it here makes every
+	// serverpanel/bzpanel start (and thus every deploy) recreate it proactively,
+	// so an existing box is healed on its next restart even before any reload.
+	// install.sh additionally drops a systemd-tmpfiles rule for boot-time
+	// persistence. Best-effort: nginx's own reload self-heal remains the backstop.
+	ensureNginxTempDirs(ctx)
+
 	logoDataURL = strings.TrimSpace(logoDataURL)
 	if err := os.WriteFile(welcomeLogoFile, []byte(logoDataURL), 0644); err != nil {
 		return fmt.Errorf("write welcome logo: %w", err)

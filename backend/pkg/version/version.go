@@ -9591,9 +9591,29 @@ const (
 	// rate-limit → no cert → nginx serves the panel's own cert → CN mismatch.
 	// Durable remedy: put the affected zones on Cloudflare (as betazeninfotech.
 	// com already is) or stand up a real secondary NS on a different network.
+	//
+	// v3.1.295 — FIX: a missing /var/cache/nginx can no longer brick nginx.
+	// Found live during the 3.1.294 deploy: the serverpanel vhost sets
+	// `client_body_temp_path /var/cache/nginx/client_temp;`, and on the migrated
+	// box /var/cache/nginx was GONE — the running master kept serving off
+	// boot-time FDs, but `nginx -t` died with mkdir()…failed, which blocks EVERY
+	// reload (SSL install, domain create) AND would make nginx fail to START on
+	// the next reboot → all sites down. The agent reload path already self-heals
+	// this reactively (ensureNginxTempDirs, v3.1.231), but the CLI/boot paths
+	// didn't, so a freshly migrated box sat on a landmine. Now closed two ways:
+	//   - EnsureDefaultWebAssets (runs on every serverpanel/bzpanel start, i.e.
+	//     every deploy) proactively calls ensureNginxTempDirs — an existing box
+	//     is healed on its next restart, before any reload is attempted.
+	//   - install.sh drops /etc/tmpfiles.d/bzpanel-nginx-cache.conf so systemd
+	//     recreates the temp/cache roots early on EVERY boot, before
+	//     nginx.service — covering the reboot-to-outage path the runtime heal
+	//     can't (nginx would already have failed to start).
+	// Applied live on 189.72.154.9 this session (dirs created + tmpfiles rule) —
+	// `nginx -t` now passes. bash -n install.sh + go vet + GOOS=linux server &
+	// bzpanel build green. Not live until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 294
+	Patch = 295
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The
