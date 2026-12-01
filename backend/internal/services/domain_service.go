@@ -924,15 +924,57 @@ func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequ
 // zone; for a primary it (re-)runs the full setup as a heal. Flips the persisted
 // Domain.Mail flag so the UI + migration reflect the new state.
 func (s *DomainService) EnableMail(ctx context.Context, id string) (*models.Domain, error) {
-	oid, err := primitive.ObjectIDFromHex(id)
+	// GetByID applies the caller's tenant scope (a vendor can't enable mail on
+	// another tenant's domain by guessing its id); enableMailFor re-checks too.
+	d, err := s.GetByID(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("invalid domain id")
-	}
-	var d models.Domain
-	if err := s.db.Collection(database.ColDomains).FindOne(ctx, bson.M{"_id": oid}).Decode(&d); err != nil {
 		return nil, fmt.Errorf("domain not found")
 	}
-	return s.enableMailFor(ctx, &d)
+	return s.enableMailFor(ctx, d)
+}
+
+// BulkEnableMail turns mail ON for every domain id in the batch, one at a time,
+// collecting a per-domain result so the UI can render success/failure inline
+// (mirrors the bulk-SSL shape). Tenant scope is enforced per domain via
+// EnableMail → GetByID, so a vendor's bulk call only touches their own domains;
+// a domain they don't own simply fails its row rather than aborting the batch.
+func (s *DomainService) BulkEnableMail(ctx context.Context, ids []string) *models.BulkMailResponse {
+	resp := &models.BulkMailResponse{Total: len(ids), Items: make([]models.BulkMailItem, 0, len(ids))}
+	for _, id := range ids {
+		d, err := s.EnableMail(ctx, id)
+		item := models.BulkMailItem{}
+		if err != nil {
+			item.Domain = id // best-effort label when the lookup itself failed
+			item.Success = false
+			item.Error = err.Error()
+			resp.Failed++
+		} else {
+			item.Domain = d.Domain
+			item.Success = true
+			resp.Success++
+		}
+		resp.Items = append(resp.Items, item)
+	}
+	return resp
+}
+
+// BulkEnableMailByName is BulkEnableMail keyed by domain name — the external-API
+// shape. Ownership is enforced per domain in enableMailFor (caller scope).
+func (s *DomainService) BulkEnableMailByName(ctx context.Context, domains []string) *models.BulkMailResponse {
+	resp := &models.BulkMailResponse{Total: len(domains), Items: make([]models.BulkMailItem, 0, len(domains))}
+	for _, name := range domains {
+		item := models.BulkMailItem{Domain: strings.ToLower(strings.TrimSpace(name))}
+		if _, err := s.EnableMailByDomain(ctx, name); err != nil {
+			item.Success = false
+			item.Error = err.Error()
+			resp.Failed++
+		} else {
+			item.Success = true
+			resp.Success++
+		}
+		resp.Items = append(resp.Items, item)
+	}
+	return resp
 }
 
 // EnableMailByDomain is EnableMail keyed by domain name — used by the external
@@ -947,6 +989,15 @@ func (s *DomainService) EnableMailByDomain(ctx context.Context, domain string) (
 }
 
 func (s *DomainService) enableMailFor(ctx context.Context, d *models.Domain) (*models.Domain, error) {
+	// Multi-tenant: a vendor can only enable mail on their own domains. This is
+	// the single choke point every enable path funnels through (UI single, UI
+	// bulk, external-API single, external-API bulk), so the check lives here once
+	// rather than at each caller. vendor_owner / is_super_admin bypass via AssertOwns.
+	if scope := GetCallerScope(ctx); scope != nil {
+		if err := scope.AssertOwns(ctx, s.db, d.User); err != nil {
+			return nil, fmt.Errorf("domain not found")
+		}
+	}
 	if s.dns == nil {
 		return nil, fmt.Errorf("DNS service is not available")
 	}

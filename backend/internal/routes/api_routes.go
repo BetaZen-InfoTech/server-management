@@ -121,6 +121,12 @@ func RegisterProgrammaticAPI(app *fiber.App, cfg *config.Config, db *mongo.Datab
 	// Enable mail on a domain (the post-create action for a web-only subdomain).
 	email.Post("/enable-mail", middleware.RequireTokenScope("email:write"), h.Programmatic.EnableMail)
 
+	// Bulk enable mail across many of the caller's domains in one call (body:
+	// {"domains":[...]}). Registered at the root — not under /email/:domain —
+	// because it addresses many domains; ownership is enforced per domain in the
+	// service. Scope email:write, same as single enable-mail.
+	root.Post("/email/bulk-enable-mail", middleware.RequireTokenScope("email:write"), h.Programmatic.BulkEnableMail)
+
 	// Cloudflare under each domain. Same per-domain ownership gate as SSL /
 	// Email. Lets a reseller integration, after adding a domain, connect it to
 	// the panel's Cloudflare account and GET the assigned nameservers to hand

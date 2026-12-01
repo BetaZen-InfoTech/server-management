@@ -132,6 +132,10 @@ func RegisterWHMRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database, h
 	domains.Post("/:id/recheck", middleware.RequirePermission("domain.view"), h.Domain.Recheck)
 	// Enable mail on an existing domain (the post-create action for a web-only subdomain).
 	domains.Post("/:id/enable-mail", middleware.RequirePermission("domain.manage"), h.Domain.EnableMail)
+	// Bulk enable mail across many domains in one call (body: {"ids":[...]}).
+	// A single-segment static path — never captured by the two-segment
+	// "/:id/enable-mail" route, and there is no "POST /:id" to shadow it.
+	domains.Post("/bulk-enable-mail", middleware.RequirePermission("domain.manage"), h.Domain.BulkEnableMail)
 	// PowerDNS nameserver delegation status for one domain (spec point 8):
 	// what the panel's nameservers are vs what the domain is delegated to now.
 	domains.Get("/:id/nameserver-status", middleware.RequirePermission("domain.view"), h.Domain.NameserverStatus)

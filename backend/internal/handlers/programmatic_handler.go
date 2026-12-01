@@ -94,6 +94,23 @@ func (h *ProgrammaticHandler) EnableMail(c *fiber.Ctx) error {
 	return response.SuccessMessage(c, "Mail enabled for "+dom.Domain, fiber.Map{"domain": dom.Domain, "mail": true})
 }
 
+// BulkEnableMail enables mail on many of the caller's domains in one call
+// (addressed by name). Per-domain failures don't abort the batch; tenant
+// ownership is enforced per domain in the service. The post-create companion to
+// the API's mail-off-by-default behaviour (v3.1.296) — provision mail on a batch
+// of web-only domains, then add mailboxes with the email endpoints.
+func (h *ProgrammaticHandler) BulkEnableMail(c *fiber.Ctx) error {
+	var body models.BulkEnableMailByNameRequest
+	if err := c.BodyParser(&body); err != nil {
+		return response.BadRequest(c, "Invalid request body", nil)
+	}
+	if len(body.Domains) == 0 {
+		return response.BadRequest(c, "domains is required (at least one domain)", nil)
+	}
+	resp := h.domains.BulkEnableMailByName(c.UserContext(), body.Domains)
+	return response.Success(c, resp)
+}
+
 // DNS ---------------------------------------------------------------------
 //
 // List and manage a domain's zone records programmatically. The common case

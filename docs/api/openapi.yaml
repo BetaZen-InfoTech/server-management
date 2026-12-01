@@ -1334,6 +1334,77 @@ paths:
       responses:
         "201": { description: Forwarder created }
 
+  /api/v1/external/email/{domain}/enable-mail:
+    post:
+      tags: [External — Email]
+      summary: Enable mail on a domain
+      description: >-
+        Required scope: `email:write`. The token must own the domain.
+        Provisions the mail server for the domain — MX / SPF / DKIM / DMARC DNS
+        records + Postfix/OpenDKIM registration — the post-create step for a
+        domain added mail-off (via the API, mail is OFF by default). Idempotent.
+        After this, create mailboxes with the mailbox endpoints.
+      security: [{ bearerApiToken: [] }]
+      parameters:
+        - { in: path, name: domain, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Mail enabled
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: { data: { type: object, properties: { domain: { type: string }, mail: { type: boolean } } } }
+        "403": { description: Token lacks `email:write` scope or does not own the domain }
+
+  /api/v1/external/email/bulk-enable-mail:
+    post:
+      tags: [External — Email]
+      summary: Enable mail on many domains
+      description: >-
+        Required scope: `email:write`. Enable mail on a batch of the caller's
+        domains in one call. Per-domain failures do NOT abort the batch — each
+        domain reports its own result — and ownership is enforced per domain, so
+        a domain the token doesn't own simply fails its row.
+      security: [{ bearerApiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [domains]
+              properties:
+                domains:
+                  type: array
+                  items: { type: string }
+                  example: ["shop.acme.com", "blog.acme.com"]
+      responses:
+        "200":
+          description: Per-domain results
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          total:   { type: integer }
+                          success: { type: integer }
+                          failed:  { type: integer }
+                          items:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                domain:  { type: string }
+                                success: { type: boolean }
+                                error:   { type: string }
+        "403": { description: Token lacks `email:write` scope }
+
   # ── External — Deploy Software ───────────────────────────────────
   /api/v1/external/deploy/services:
     get:

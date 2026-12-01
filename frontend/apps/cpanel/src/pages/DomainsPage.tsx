@@ -34,6 +34,7 @@ import {
   ShieldCheck,
   Copy,
   Lock,
+  Mail,
 } from "lucide-react";
 
 // CfNsStatus mirrors backend services.NameserverStatus from the tenant-scoped
@@ -62,6 +63,7 @@ interface Domain {
   bandwidth_limit_gb: number;
   ssl_active: boolean;
   force_ssl: boolean;
+  mail?: boolean;
   status: "active" | "suspended" | "pending";
   registrar?: string;
   registered_on?: string | null;
@@ -196,6 +198,9 @@ export default function DomainsPage() {
   // somehow sends `all=true`.
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [exporting, setExporting] = useState<"csv" | "xlsx" | null>(null);
+  // Bulk Enable Mail — turns mail ON for every selected (web-only) domain
+  // in one call. Separate `running` flag drives the button's loading state.
+  const [bulkMailRunning, setBulkMailRunning] = useState(false);
 
   // Domain detail modal + its Cloudflare nameserver status (tenant-scoped).
   const [infoTarget, setInfoTarget] = useState<Domain | null>(null);
@@ -321,6 +326,46 @@ export default function DomainsPage() {
     } catch {
       setDomains((prev) => prev.map((dom) => (dom.id === d.id ? { ...dom, force_ssl: !enabling } : dom)));
       toast.error("Failed to toggle Force HTTPS");
+    }
+  };
+
+  // Enable mail for a single web-only domain. Mirrors the WHM page's
+  // handleEnableMail: POST the enable endpoint, flip the row's mail flag
+  // optimistically on success.
+  const handleEnableMail = async (d: Domain) => {
+    try {
+      await api.post(`/domains/${d.id}/enable-mail`);
+      toast.success(`Mail enabled for ${d.domain}`);
+      setDomains((prev) => prev.map((dom) => (dom.id === d.id ? { ...dom, mail: true } : dom)));
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message || "Failed to enable mail");
+    }
+  };
+
+  // Bulk enable mail for every selected domain in one call. Refetches the
+  // list so mail-off rows update and clears the selection afterwards.
+  const handleBulkEnableMail = async () => {
+    if (selectedIds.size === 0) {
+      toast.error("No domains selected");
+      return;
+    }
+    setBulkMailRunning(true);
+    try {
+      const res = await api.post("/domains/bulk-enable-mail", { ids: Array.from(selectedIds) });
+      const data = res.data?.data || {};
+      const success = data.success ?? 0;
+      const failed = data.failed ?? 0;
+      if (failed === 0) {
+        toast.success(`Mail enabled: ${success} ok, ${failed} failed`);
+      } else {
+        toast.error(`Mail enabled: ${success} ok, ${failed} failed`);
+      }
+      await fetchDomains();
+      setSelectedIds(new Set());
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message || "Bulk enable mail failed");
+    } finally {
+      setBulkMailRunning(false);
     }
   };
 
@@ -635,6 +680,15 @@ export default function DomainsPage() {
           >
             <FolderOpen size={14} />
           </button>
+          {d.mail === false && (
+            <button
+              onClick={() => handleEnableMail(d)}
+              title="Enable mail for this domain"
+              className="p-1.5 rounded hover:bg-panel-bg text-panel-muted hover:text-brand-400 transition-colors"
+            >
+              <Mail size={14} />
+            </button>
+          )}
           <button
             onClick={() => openEditRegistration(d)}
             title="Edit registration (registrar, expiry, nameservers)"
@@ -709,6 +763,18 @@ export default function DomainsPage() {
             <FileText size={14} className="mr-1" />
             {exporting === "xlsx" ? "Exporting…" : selectedIds.size > 0 ? `Export ${selectedIds.size} (Excel)` : "Export Excel"}
           </Button>
+          {selectedIds.size > 0 && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleBulkEnableMail}
+              disabled={bulkMailRunning}
+              title={`Enable mail for the ${selectedIds.size} selected domain(s)`}
+            >
+              <Mail size={14} className={bulkMailRunning ? "animate-pulse mr-1" : "mr-1"} />
+              {bulkMailRunning ? "Enabling…" : `Enable Mail (${selectedIds.size})`}
+            </Button>
+          )}
           <Button variant="secondary" size="sm" onClick={() => setShowBulk(true)}>
             <Upload size={14} className="mr-1" /> Bulk Upload
           </Button>

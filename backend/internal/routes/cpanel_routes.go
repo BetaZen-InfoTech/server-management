@@ -60,6 +60,12 @@ func RegisterCPanelRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database
 	cpanel.Patch("/domains/:id/document-root", h.Domain.SetDocumentRoot)
 	cpanel.Patch("/domains/:id/registration", h.Domain.UpdateRegistration)
 	cpanel.Post("/domains/:id/recheck", h.Domain.Recheck)
+	// Enable mail on an existing domain (post-create action for a web-only
+	// subdomain). Tenant scope enforced in the service (EnableMail → GetByID),
+	// so a vendor can only enable mail on their own domains.
+	cpanel.Post("/domains/:id/enable-mail", h.Domain.EnableMail)
+	// Bulk enable mail across many of the caller's domains (body: {"ids":[...]}).
+	cpanel.Post("/domains/bulk-enable-mail", h.Domain.BulkEnableMail)
 	// Cloudflare nameserver status + verify for the vendor's OWN domain. Tenant
 	// scoping is enforced inside GetByID (AssertOwnsDomain), so a vendor can only
 	// see/verify a domain they own — the centralized owner token does the CF work.

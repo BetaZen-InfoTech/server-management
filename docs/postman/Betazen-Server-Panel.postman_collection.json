@@ -1330,6 +1330,58 @@
 			},
 			"item": [
 				{
+					"name": "Enable Mail (single)",
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/api/v1/external/email/{{tenant_domain}}/enable-mail",
+							"host": [
+								"{{base_url}}"
+							],
+							"path": [
+								"api",
+								"v1",
+								"external",
+								"email",
+								"{{tenant_domain}}",
+								"enable-mail"
+							]
+						},
+						"description": "Provisions the mail server (MX/SPF/DKIM/DMARC + Postfix/OpenDKIM) for the domain. Required scope: email:write. Post-create step for a domain added mail-off (API mail is OFF by default). Idempotent. Add mailboxes afterwards."
+					}
+				},
+				{
+					"name": "Bulk Enable Mail",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"domains\": [\"shop.acme-store.com\", \"blog.acme-store.com\"]\n}"
+						},
+						"url": {
+							"raw": "{{base_url}}/api/v1/external/email/bulk-enable-mail",
+							"host": [
+								"{{base_url}}"
+							],
+							"path": [
+								"api",
+								"v1",
+								"external",
+								"email",
+								"bulk-enable-mail"
+							]
+						},
+						"description": "Enables mail on a batch of the caller's domains. Required scope: email:write. Per-domain failures don't abort the batch; ownership enforced per domain. Returns { total, success, failed, items[] }."
+					}
+				},
+				{
 					"name": "List Mailboxes",
 					"request": {
 						"method": "GET",

@@ -9652,9 +9652,34 @@ const (
 	//  New TestExpandImplicitAliases_{NoCname,PreservesOperatorCname}; full
 	//  internal/... tests + GOOS=linux build of all 4 binaries green. Not live
 	//  until bzpanel deploy.
+	//
+	// v3.1.297 — FEATURE: enable mail later, from every surface. The companion to
+	// v3.1.296's mail-off-by-default: a domain/subdomain created web-only (and
+	// every API-created domain) can now be flipped to full mail on demand, so the
+	// operator can "turn the mail server on in the future, then add mailboxes".
+	// Single enable already existed (WHM UI + external API); this adds BULK enable
+	// everywhere + the missing cPanel single, all through one tenant-safe choke
+	// point:
+	//   - DomainService: BulkEnableMail(ids) + BulkEnableMailByName(domains), and
+	//     EnableMail now routes through GetByID (tenant scope). enableMailFor
+	//     gained a per-domain ownership check (GetCallerScope.AssertOwns) so EVERY
+	//     path — UI single, UI bulk, API single, API bulk — is confined to the
+	//     caller's own domains; a non-owned domain just fails its row.
+	//   - Routes: WHM POST /domains/bulk-enable-mail; cPanel POST
+	//     /domains/:id/enable-mail (was missing) + /domains/bulk-enable-mail;
+	//     external API POST /email/bulk-enable-mail (scope email:write). Response
+	//     is the bulk shape {total,success,failed,items[{domain,success,error}]}.
+	//   - Frontend: WHM bulk "Enable Mail" in the selection action bar (single
+	//     per-row already existed); cPanel per-row "Enable Mail" (shown when
+	//     mail is off) + bulk. tsc --noEmit clean both apps.
+	//   - Docs: openapi.yaml + API-Reference.md + Postman collection document the
+	//     single + bulk enable-mail endpoints.
+	// New models.Bulk{EnableMailRequest,EnableMailByNameRequest,MailItem,
+	// MailResponse}. internal/{services,handlers} tests + GOOS=linux server &
+	// bzpanel build green. Not live until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 296
+	Patch = 297
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

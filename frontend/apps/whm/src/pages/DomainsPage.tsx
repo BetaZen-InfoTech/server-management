@@ -286,6 +286,10 @@ export default function DomainsPage() {
   // for the per-row outcome modal.
   const [whoisBulkRunning, setWhoisBulkRunning] = useState(false);
   const [whoisBulkResult, setWhoisBulkResult] = useState<any>(null);
+  // Bulk Enable Mail — turns mail ON for every selected (web-only) domain
+  // in one call. Separate `running` flag mirrors the whoisBulkRunning
+  // pattern so the button reflects the in-flight request.
+  const [bulkMailRunning, setBulkMailRunning] = useState(false);
   // Selection state for the row-checkbox column. Stored as a Set so
   // toggle is O(1); cleared whenever the underlying list is refetched
   // (after an add / delete / bulk upload) so a selection from the
@@ -897,6 +901,35 @@ export default function DomainsPage() {
     }
   };
 
+  // handleBulkEnableMail — turns mail ON for every selected domain in one
+  // call. Mirrors handleBulkWhoisRefresh: a `running` flag drives the
+  // button, the list is refetched so mail-off badges clear, and the
+  // selection is cleared afterwards.
+  const handleBulkEnableMail = async () => {
+    if (selectedIds.size === 0) {
+      toast.error("No domains selected");
+      return;
+    }
+    setBulkMailRunning(true);
+    try {
+      const res = await api.post("/domains/bulk-enable-mail", { ids: Array.from(selectedIds) });
+      const data = res.data?.data || {};
+      const success = data.success ?? 0;
+      const failed = data.failed ?? 0;
+      if (failed === 0) {
+        toast.success(`Mail enabled: ${success} ok, ${failed} failed`);
+      } else {
+        toast.error(`Mail enabled: ${success} ok, ${failed} failed`);
+      }
+      await fetchDomains();
+      setSelectedIds(new Set());
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message || "Bulk enable mail failed");
+    } finally {
+      setBulkMailRunning(false);
+    }
+  };
+
   const handlePublishBimi = async (d: Domain) => {
     try {
       // Is a shared mail logo already uploaded? (One SVG is shared across all
@@ -1405,6 +1438,17 @@ export default function DomainsPage() {
               ? `Recheck WHOIS (${selectedIds.size})`
               : "Recheck WHOIS"}
           </Button>
+          {selectedIds.size > 0 && (
+            <Button
+              onClick={handleBulkEnableMail}
+              disabled={bulkMailRunning}
+              title={`Enable mail for the ${selectedIds.size} selected domain(s)`}
+              className="flex items-center gap-2 px-3 py-2 bg-panel-surface border border-panel-border rounded-lg text-panel-text hover:bg-panel-border/40 transition-colors text-sm disabled:opacity-50"
+            >
+              <Mail size={14} className={bulkMailRunning ? "animate-pulse" : ""} />
+              {bulkMailRunning ? "Enabling…" : "Enable Mail"}
+            </Button>
+          )}
           {selectedIds.size > 0 && (
             <Button
               onClick={() => setShowBulkDeleteModal(true)}

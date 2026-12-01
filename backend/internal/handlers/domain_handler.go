@@ -145,6 +145,22 @@ func (h *DomainHandler) EnableMail(c *fiber.Ctx) error {
 	return response.SuccessMessage(c, "Mail enabled for "+d.Domain, d)
 }
 
+// BulkEnableMail turns mail ON for many domains at once (by id). Per-domain
+// failures don't abort the batch — each row reports its own success/error, and
+// tenant scope is enforced per domain in the service, so a vendor only touches
+// their own domains.
+func (h *DomainHandler) BulkEnableMail(c *fiber.Ctx) error {
+	var body models.BulkEnableMailRequest
+	if err := c.BodyParser(&body); err != nil {
+		return response.BadRequest(c, "Invalid request body", nil)
+	}
+	if len(body.IDs) == 0 {
+		return response.BadRequest(c, "ids is required (at least one domain id)", nil)
+	}
+	resp := h.service.BulkEnableMail(c.UserContext(), body.IDs)
+	return response.Success(c, resp)
+}
+
 func (h *DomainHandler) Update(c *fiber.Ctx) error {
 	id := c.Params("id")
 	var body map[string]interface{}

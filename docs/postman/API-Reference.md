@@ -901,6 +901,34 @@ The `:domain` path scope means every per-domain request is namespaced. Mailbox a
 
 > **Domain ownership (v3.1.163+).** Every `/email/{domain}/*` call is gated on the token's tenant owning `{domain}`; a non-owned domain returns **404 `NOT_FOUND`** (`domain not found`). In addition, a mailbox path passed as a *full address* (e.g. `.../mailboxes/ceo@other.com/...`) must be under `{domain}` or it is rejected, and `DELETE /forwarders/{id}` only removes a forwarder whose source is under `{domain}`. These close a cross-tenant access gap where the token merely had to *hold* the scope; they do not affect a token operating on its own domains.
 
+### POST `/api/v1/external/email/{domain}/enable-mail`
+
+**Required scope** — `email:write`.
+
+Provisions the mail server for the domain — MX / SPF / DKIM / DMARC records + Postfix/OpenDKIM registration. This is the **post-create step** for a domain added mail-off: via the API, mail is OFF by default (see `subdomain_mail` on Create Domain), so you call this (or pass `subdomain_mail: true` at create) before adding mailboxes. Idempotent — calling it on a domain that already has mail is a no-op success.
+
+**Response — 200** — `{ "domain": "...", "mail": true }`.
+
+### POST `/api/v1/external/email/bulk-enable-mail`
+
+**Required scope** — `email:write`. Enable mail on a **batch** of the caller's domains in one call.
+
+**Request body**
+
+| Field | Type | Required | Description |
+|---|---|:---:|---|
+| `domains` | string[] | ✓ | Domain names to enable mail on |
+
+Per-domain failures do **not** abort the batch, and ownership is enforced per domain — a domain the token doesn't own simply fails its own row.
+
+**Response — 200**
+
+```json
+{ "data": { "total": 2, "success": 2, "failed": 0,
+  "items": [ { "domain": "shop.acme.com", "success": true },
+             { "domain": "blog.acme.com", "success": true } ] } }
+```
+
 ### GET `/api/v1/external/email/{domain}/mailboxes`
 
 **Required scope** — `email:read`.

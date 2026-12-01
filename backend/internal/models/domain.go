@@ -227,6 +227,36 @@ type CreateDomainRequest struct {
 	SkipCloudflare bool `json:"-"`
 }
 
+// BulkEnableMailRequest turns mail ON for many domains at once, addressed by
+// their internal ids. Used by the WHM + User Panel "Enable Mail" bulk action,
+// the panel-side counterpart to creating domains mail-off then provisioning mail
+// later (v3.1.296 made subdomain/API mail opt-in).
+type BulkEnableMailRequest struct {
+	IDs []string `json:"ids" validate:"required,min=1"`
+}
+
+// BulkEnableMailByNameRequest is the external-API shape — integrators address
+// domains by name, not internal id.
+type BulkEnableMailByNameRequest struct {
+	Domains []string `json:"domains" validate:"required,min=1"`
+}
+
+// BulkMailItem is the per-domain outcome of a bulk enable-mail run.
+type BulkMailItem struct {
+	Domain  string `json:"domain"`
+	Success bool   `json:"success"`
+	Error   string `json:"error,omitempty"`
+}
+
+// BulkMailResponse is the aggregate result of a bulk enable-mail run; mirrors
+// the bulk-SSL response shape so frontends can reuse the same progress UI.
+type BulkMailResponse struct {
+	Total   int            `json:"total"`
+	Success int            `json:"success"`
+	Failed  int            `json:"failed"`
+	Items   []BulkMailItem `json:"items"`
+}
+
 // UpdateRegistrationRequest patches just the registration/whois fields
 // on an existing domain — used by the "Edit registration" action so
 // resource-limit tweaks and registration edits stay on distinct modals.
