@@ -278,10 +278,10 @@ Commands:
                              so the live certificate never changes; originals
                              are backed up. Idempotent.
                              Aliases: fix-ssl-renewal.
-  heal-www                   Make https://www.<d> + https://cname.<d> work
-                             for every domain on the box. Walks every panel
-                             domain, ensures www.<d> + cname.<d> are in the
-                             nginx vhost server_name list, and reissues the
+  heal-www                   Make https://www.<d> work for every domain on
+                             the box. Walks every panel domain, ensures
+                             www.<d> is in the nginx vhost server_name list,
+                             and reissues the
                              Let's Encrypt cert with both as additional SANs.
                              Idempotent. Use after upgrading to v3.1.11+ to
                              heal Deploy Software / reverse-proxy / static-
@@ -1881,7 +1881,7 @@ func cmdHealDNS() error {
 	defer dCur.Close(ctx)
 
 	var (
-		total, withParent, healedA, healedWWW, healedCNAME, alreadyOK, skippedApex int
+		total, withParent, healedA, healedWWW, alreadyOK, skippedApex int
 		failures                                                                   []string
 	)
 	for dCur.Next(ctx) {
@@ -1975,39 +1975,11 @@ func cmdHealDNS() error {
 			}
 		}
 
-		// `cname.<sub>` flat-alias check — same shape as the `www`
-		// backfill above. Domains created before v3.1.10 won't have
-		// this record; we backfill so external services that ask the
-		// operator to "add cname.<X> pointing to <X>" work without a
-		// manual DNS edit. Counted in healedCNAME so the summary
-		// distinguishes www-CNAME healing from cname-CNAME healing.
-		cnameAliasName := "cname." + subPart
-		caCount, _ := recCol.CountDocuments(ctx, bson.M{
-			"zone_id": z.id, "type": "CNAME", "name": cnameAliasName,
-		})
-		if caCount == 0 {
-			now := time.Now()
-			cnameTarget := d.Domain + "."
-			if _, err := recCol.InsertOne(ctx, bson.M{
-				"zone_id":    z.id,
-				"type":       "CNAME",
-				"name":       cnameAliasName,
-				"value":      cnameTarget,
-				"ttl":        3600,
-				"created_at": now,
-				"updated_at": now,
-			}); err == nil {
-				if e := exec.Command("pdnsutil", "replace-rrset", parent, cnameAliasName, "CNAME", "3600", cnameTarget).Run(); e == nil {
-					healedCNAME++
-					fmt.Printf("  + CNAME %s.%s → %s\n", cnameAliasName, parent, cnameTarget)
-				} else {
-					failures = append(failures, fmt.Sprintf("%s: pdnsutil replace-rrset cname CNAME failed: %v", d.Domain, e))
-				}
-			} else {
-				failures = append(failures, fmt.Sprintf("%s: insert cname CNAME: %v", d.Domain, err))
-			}
-		}
-		if aCount > 0 && cCount > 0 && caCount > 0 {
+		// v3.1.296: the `cname.<sub>` flat alias is no longer backfilled — the
+		// cname.<domain> feature was removed end-to-end (no path creates it).
+		// Any legacy cname record already in the zone is left untouched;
+		// Domain.Delete still sweeps it on removal.
+		if aCount > 0 && cCount > 0 {
 			alreadyOK++
 		}
 	}
@@ -2016,7 +1988,7 @@ func cmdHealDNS() error {
 
 	// Reload pdns once at the end so the live answer set picks up every
 	// rrset we just wrote in one shot.
-	if healedA+healedWWW+healedCNAME > 0 {
+	if healedA+healedWWW > 0 {
 		_ = exec.Command("pdns_control", "reload").Run()
 	}
 
@@ -2027,7 +1999,6 @@ func cmdHealDNS() error {
 	fmt.Printf("  already healthy       : %d\n", alreadyOK)
 	fmt.Printf("  A records added       : %d\n", healedA)
 	fmt.Printf("  www CNAMEs added      : %d\n", healedWWW)
-	fmt.Printf("  cname CNAMEs added    : %d\n", healedCNAME)
 	fmt.Printf("  skipped (apex / no parent): %d\n", skippedApex)
 	fmt.Printf("  stale dns_zones pruned: %d\n", len(stale))
 	if len(failures) > 0 {
@@ -2036,7 +2007,7 @@ func cmdHealDNS() error {
 			fmt.Println("    !", f)
 		}
 	}
-	totalChanges := healedA + healedWWW + healedCNAME + len(stale)
+	totalChanges := healedA + healedWWW + len(stale)
 	if totalChanges == 0 && len(failures) == 0 {
 		fmt.Println("✓ no orphan subdomain rows or stale zones — DNS state is clean")
 	} else if len(failures) == 0 {
@@ -2193,9 +2164,13 @@ func cmdHealWWW() error {
 			continue
 		}
 
+		// v3.1.296: only www is ensured now — the cname.<d> flat alias was
+		// removed end-to-end (no DNS record is created for it), so adding a
+		// cname SAN would just fail HTTP-01 against a name that doesn't resolve.
+		// Existing cname SANs on a legacy cert are preserved (re-added below via
+		// the `sans` loop), just never freshly added.
 		needWWW := !sansContains(sans, "www."+dom)
-		needCname := !sansContains(sans, "cname."+dom)
-		if !needWWW && !needCname {
+		if !needWWW {
 			certAlreadyOK++
 			continue
 		}
@@ -2226,9 +2201,6 @@ func cmdHealWWW() error {
 		if needWWW {
 			add("www." + dom)
 		}
-		if needCname {
-			add("cname." + dom)
-		}
 
 		if out, runErr := exec.CommandContext(ctx, "certbot", args...).CombinedOutput(); runErr != nil {
 			tail := strings.TrimSpace(string(out))
@@ -2239,7 +2211,7 @@ func cmdHealWWW() error {
 			continue
 		}
 		certHealed++
-		fmt.Printf("  + cert reissued for %s with www + cname\n", dom)
+		fmt.Printf("  + cert reissued for %s with www\n", dom)
 	}
 
 	// 3. Reload nginx ONCE at the end if anything changed. nginx -t
@@ -2271,16 +2243,20 @@ func cmdHealWWW() error {
 		}
 	}
 	if nginxHealed+certHealed == 0 && len(failures) == 0 {
-		fmt.Println("✓ every domain already covers www + cname — nothing to do")
+		fmt.Println("✓ every domain already covers www — nothing to do")
 	}
 	return nil
 }
 
-// healVhostServerNames walks an nginx vhost body and adds www.<d> +
-// cname.<d> to every `server_name <d> ...;` line where they're missing.
-// Preserves indentation, existing aliases, and trailing semicolons.
-// Returns (newBody, changed) — changed=false means the body was already
-// healthy and the caller should skip the file write.
+// healVhostServerNames walks an nginx vhost body and adds www.<d> to every
+// `server_name <d> ...;` line where it's missing. Preserves indentation,
+// existing aliases, and trailing semicolons. Returns (newBody, changed) —
+// changed=false means the body was already healthy and the caller should skip
+// the file write.
+//
+// v3.1.296: only www is ensured now (the cname.<d> flat alias was removed
+// end-to-end). Any legacy cname.<d> already present on a server_name line is
+// left untouched — we neither add nor strip it.
 //
 // Matches every server_name line that mentions the apex domain so a
 // vhost with separate :80 and :443 blocks both get fixed in one pass.
@@ -2288,7 +2264,6 @@ func healVhostServerNames(body, domain string) (string, bool) {
 	lines := strings.Split(body, "\n")
 	changed := false
 	wantWWW := "www." + domain
-	wantCname := "cname." + domain
 	for i, line := range lines {
 		// Trim once for the matcher; preserve original on no-op.
 		trim := strings.TrimSpace(line)
@@ -2314,10 +2289,6 @@ func healVhostServerNames(body, domain string) (string, bool) {
 		mutated := false
 		if !hostSet[strings.ToLower(wantWWW)] {
 			hosts = append(hosts, wantWWW)
-			mutated = true
-		}
-		if !hostSet[strings.ToLower(wantCname)] {
-			hosts = append(hosts, wantCname)
 			mutated = true
 		}
 		if mutated {

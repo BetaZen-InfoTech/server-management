@@ -43,7 +43,7 @@ const acmeChallengeLocation = `    location ^~ /.well-known/acme-challenge/ {
 //      (same vhost, same SAN list) instead of a name-mismatch.
 const vhostTemplate = `server {
     listen 80;
-    server_name {{.Domain}} www.{{.Domain}} cname.{{.Domain}};
+    server_name {{.Domain}} www.{{.Domain}};
     root {{.DocumentRoot}};
     index index.php index.html;
 
@@ -70,7 +70,7 @@ const vhostTemplate = `server {
 
 const vhostSSLTemplate = `server {
     listen 80;
-    server_name {{.Domain}} www.{{.Domain}} cname.{{.Domain}};
+    server_name {{.Domain}} www.{{.Domain}};
 
 ` + acmeChallengeLocation + `    location / {
         return 301 https://$host$request_uri;
@@ -79,7 +79,7 @@ const vhostSSLTemplate = `server {
 
 server {
     listen 443 ssl;
-    server_name {{.Domain}} www.{{.Domain}} cname.{{.Domain}};
+    server_name {{.Domain}} www.{{.Domain}};
     root {{.DocumentRoot}};
     index index.php index.html;
 
@@ -119,7 +119,7 @@ server {
 // surfaced exactly this in production.
 const reverseProxyTemplate = `server {
     listen 80;
-    server_name {{.Domain}} www.{{.Domain}} cname.{{.Domain}};
+    server_name {{.Domain}} www.{{.Domain}};
     client_max_body_size 0;
     client_body_timeout 600s;
 
@@ -141,7 +141,7 @@ const reverseProxyTemplate = `server {
 
 const reverseProxySSLTemplate = `server {
     listen 80;
-    server_name {{.Domain}} www.{{.Domain}} cname.{{.Domain}};
+    server_name {{.Domain}} www.{{.Domain}};
 
 ` + acmeChallengeLocation + `    location / {
         return 301 https://$host$request_uri;
@@ -150,7 +150,7 @@ const reverseProxySSLTemplate = `server {
 
 server {
     listen 443 ssl;
-    server_name {{.Domain}} www.{{.Domain}} cname.{{.Domain}};
+    server_name {{.Domain}} www.{{.Domain}};
     client_max_body_size 0;
     client_body_timeout 600s;
 
@@ -308,7 +308,7 @@ func CreateStaticVhost(ctx context.Context, domain, rootDir string) error {
 
 	content := fmt.Sprintf(`server {
     listen 80;
-    server_name %s www.%s cname.%s;
+    server_name %s www.%s;
     root %s;
     index index.html;
 
@@ -321,7 +321,7 @@ func CreateStaticVhost(ctx context.Context, domain, rootDir string) error {
         try_files $uri $uri/ /index.html;
     }
 }
-`, domain, domain, domain, rootDir, domain, domain, acmeChallengeLocation)
+`, domain, domain, rootDir, domain, domain, acmeChallengeLocation)
 
 	availPath, enabledPath, err := writeVhostConfig(ctx, domain, []byte(content))
 	if err != nil {
@@ -352,7 +352,7 @@ func CreateStaticVhostWithSSL(ctx context.Context, domain, rootDir, certPath, ke
 
 	content := fmt.Sprintf(`server {
     listen 80;
-    server_name %s www.%s cname.%s;
+    server_name %s www.%s;
 
 %s    location / {
         return 301 https://$host$request_uri;
@@ -361,7 +361,7 @@ func CreateStaticVhostWithSSL(ctx context.Context, domain, rootDir, certPath, ke
 
 server {
     listen 443 ssl;
-    server_name %s www.%s cname.%s;
+    server_name %s www.%s;
     root %s;
     index index.html;
 
@@ -378,7 +378,7 @@ server {
         try_files $uri $uri/ /index.html;
     }
 }
-`, domain, domain, domain, acmeChallengeLocation, domain, domain, domain, rootDir, certPath, keyPath, domain, domain)
+`, domain, domain, acmeChallengeLocation, domain, domain, rootDir, certPath, keyPath, domain, domain)
 
 	availPath, enabledPath, err := writeVhostConfig(ctx, domain, []byte(content))
 	if err != nil {
@@ -662,7 +662,7 @@ func WriteSuspendedVhost(ctx context.Context, domain string) error {
 	if hasSSL {
 		content = fmt.Sprintf(`server {
     listen 80;
-    server_name %s www.%s cname.%s;
+    server_name %s www.%s;
 
 %s    location / {
         return 301 https://$host$request_uri;
@@ -671,7 +671,7 @@ func WriteSuspendedVhost(ctx context.Context, domain string) error {
 
 server {
     listen 443 ssl;
-    server_name %s www.%s cname.%s;
+    server_name %s www.%s;
 
     ssl_certificate /etc/letsencrypt/live/%s/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/%s/privkey.pem;
@@ -694,11 +694,11 @@ server {
         internal;
     }
 }
-`, domain, domain, domain, acmeChallengeLocation, domain, domain, domain, domain, domain, domain, domain, suspendedDocRoot)
+`, domain, domain, acmeChallengeLocation, domain, domain, domain, domain, domain, domain, suspendedDocRoot)
 	} else {
 		content = fmt.Sprintf(`server {
     listen 80;
-    server_name %s www.%s cname.%s;
+    server_name %s www.%s;
 
     access_log /var/log/nginx/%s-access.log;
     error_log /var/log/nginx/%s-error.log;
@@ -714,7 +714,7 @@ server {
         internal;
     }
 }
-`, domain, domain, domain, domain, domain, acmeChallengeLocation, suspendedDocRoot)
+`, domain, domain, domain, domain, acmeChallengeLocation, suspendedDocRoot)
 	}
 
 	availPath, enabledPath, err := writeVhostConfig(ctx, domain, []byte(content))

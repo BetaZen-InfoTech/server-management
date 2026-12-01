@@ -229,10 +229,47 @@ components:
           description: >-
             Deployment tier for the new domain/subdomain. Empty or
             unrecognised values normalise to "prod" server-side.
+        dns_provider:
+          type: string
+          enum: [cloudflare, powerdns]
+          description: >-
+            Which DNS backend authoritatively serves the new domain. Empty
+            resolves to the panel's global default (usually "powerdns").
+        subdomain_mail:
+          type: boolean
+          default: false
+          description: >-
+            Opt this domain into mail setup (MX / SPF / DKIM / DMARC + Postfix /
+            OpenDKIM). Default **false**. Via the API, mail is OFF by default for
+            EVERYTHING you create (primary domains included) — the API never
+            auto-provisions mail. Set `true` here to provision it at create time,
+            or enable it later with `POST /email/{domain}/enable-mail`. (On the
+            panel UI a primary domain always gets mail and this flag only governs
+            subdomains; the API is stricter so integrations are explicit.)
         registrar:    { type: string }
         registered_on: { type: string, format: date }
         expires_on:   { type: string, format: date }
         auto_renew:   { type: boolean }
+
+    DNSRecord:
+      type: object
+      properties:
+        id:    { type: string }
+        type:  { type: string, example: "A", description: "A AAAA CNAME MX TXT NS SRV CAA … (DMARC/SPF are authored as TXT aliases)" }
+        name:  { type: string, example: "cname", description: "Zone-relative label; '@' for the apex. An FQDN within the zone is accepted and canonicalised." }
+        value: { type: string, example: "203.0.113.10" }
+        ttl:   { type: integer, example: 3600 }
+        priority: { type: integer, description: "MX/SRV priority" }
+
+    CreateRecordRequest:
+      type: object
+      required: [type, name, value]
+      properties:
+        type:  { type: string, enum: [A, AAAA, AFSDB, ALIAS, CAA, CNAME, DMARC, DNAME, DS, HINFO, HTTPS, LOC, MX, NAPTR, NS, PTR, RP, SOA, SPF, SRV, TXT] }
+        name:  { type: string, example: "cname", description: "Zone-relative label ('@' = apex). E.g. name='cname' + type='A' creates cname.<domain>." }
+        value: { type: string, example: "203.0.113.10" }
+        ttl:   { type: integer, description: "Defaults per-type when 0/omitted." }
+        priority: { type: integer }
 
     MintGuestLinkRequest:
       type: object
@@ -346,7 +383,7 @@ components:
           type: array
           items:
             type: string
-            enum: [domain:read, domain:write, email:read, email:write, email:webmail, email:password, ssl:read, ssl:write, deploy:read, deploy:link, webhook:manage, guest:create, cloudflare:read, cloudflare:write]
+            enum: [domain:read, domain:write, dns:read, dns:write, email:read, email:write, email:webmail, email:password, ssl:read, ssl:write, deploy:read, deploy:link, webhook:manage, guest:create, cloudflare:read, cloudflare:write]
         pinned_vendor_id:
           type: string
           description: "vendor_owner only — locks every call from this token to the named vendor's tenant. vendor_admin tokens cannot set this field."
@@ -627,6 +664,77 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - properties: { data: { $ref: "#/components/schemas/Domain" } }
         "403": { description: Token lacks `domain:write` scope }
+
+  # ── External — DNS records ───────────────────────────────────────
+  /api/v1/external/dns/{domain}:
+    parameters:
+      - name: domain
+        in: path
+        required: true
+        schema: { type: string }
+        description: "One of the caller's own domains (per-domain ownership enforced)."
+    get:
+      tags: [DNS]
+      summary: List a domain's DNS records
+      description: "Required scope: `dns:read`. The token must own the domain."
+      security: [{ bearerApiToken: [] }]
+      responses:
+        "200":
+          description: Zone records
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: { data: { type: array, items: { $ref: "#/components/schemas/DNSRecord" } } }
+        "403": { description: Token lacks `dns:read` scope or does not own the domain }
+    post:
+      tags: [DNS]
+      summary: Create a DNS record
+      description: >-
+        Required scope: `dns:write`. The token must own the domain. Add any
+        zone record — e.g. a `cname.<domain>` alias with
+        `{"type":"A","name":"cname","value":"<server-ip>"}` or
+        `{"type":"CNAME","name":"cname","value":"<domain>."}`. (The zone
+        bootstrap seeds only the apex A + the single `www` CNAME, so any further
+        record is added explicitly here.)
+      security: [{ bearerApiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateRecordRequest" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: { data: { $ref: "#/components/schemas/DNSRecord" } }
+        "400": { description: Invalid record (bad type/value, or duplicate) }
+        "403": { description: Token lacks `dns:write` scope or does not own the domain }
+
+  /api/v1/external/dns/{domain}/records/{id}:
+    delete:
+      tags: [DNS]
+      summary: Delete a DNS record
+      description: "Required scope: `dns:write`. The token must own the domain."
+      security: [{ bearerApiToken: [] }]
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          schema: { type: string }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+          description: "The record id returned by the list/create endpoints."
+      responses:
+        "200": { description: Deleted }
+        "403": { description: Token lacks `dns:write` scope or does not own the domain }
 
   # ── External — Cloudflare ────────────────────────────────────────
   /api/v1/external/cloudflare/{domain}:

@@ -575,8 +575,12 @@ func (s *DNSService) CreateZone(ctx context.Context, req *models.CreateZoneReque
 		}
 	}
 
-	// Auto-setup mail server and mail DNS records
-	s.setupMailServer(ctx, req.Domain, req.ServerIP, &zone)
+	// Auto-setup mail server and mail DNS records — unless the caller opted out
+	// (DomainService.Create sets SkipMail for a primary domain added mail-off via
+	// the external API, so no MX/SPF/DMARC/DKIM is published for a web-only zone).
+	if !req.SkipMail {
+		s.setupMailServer(ctx, req.Domain, req.ServerIP, &zone)
+	}
 
 	return &zone, nil
 }

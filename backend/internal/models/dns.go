@@ -122,6 +122,13 @@ type CreateZoneRequest struct {
 	Nameservers []string    `json:"nameservers"`
 	Template    string      `json:"template" validate:"omitempty,oneof=standard email wordpress blank"`
 	Records     []DNSRecord `json:"records"`
+	// SkipMail is an INTERNAL flag (never accepted from JSON) that tells
+	// CreateZone NOT to auto-provision the mail server + MX/SPF/DMARC/DKIM for
+	// this zone. Default false preserves the historic "a new zone gets mail"
+	// behaviour for the DNS-page "Create Zone" path; DomainService.Create sets it
+	// true when a PRIMARY domain is added mail-off (external API without an
+	// explicit opt-in), so the Mail flag and what's on disk never drift.
+	SkipMail bool `json:"-"`
 }
 
 type CreateRecordRequest struct {

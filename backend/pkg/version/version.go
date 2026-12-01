@@ -9611,9 +9611,50 @@ const (
 	// Applied live on 189.72.154.9 this session (dirs created + tmpfiles rule) —
 	// `nginx -t` now passes. bash -n install.sh + go vet + GOOS=linux server &
 	// bzpanel build green. Not live until bzpanel deploy.
+	//
+	// v3.1.296 — subdomain-mail opt-in restored + cname.<domain> removed
+	// end-to-end, consistently across EVERY path (manual / bulk / API / heal /
+	// transfer). Two operator-requested changes:
+	//
+	//  A. MAIL is opt-in again. v3.1.252 had made DomainService.Create wire mail
+	//     (MX/SPF/DMARC/DKIM + Postfix/OpenDKIM) UNCONDITIONALLY, ignoring the
+	//     subdomain_mail field + "Set up mail for this subdomain" checkbox that
+	//     the UI, the request model and the docs all still advertised as opt-in.
+	//     So a web-only subdomain (e.g. restaurant.easycrm4u.com) got mail records
+	//     it never asked for. Now a single `domainHasMail` decision drives BOTH
+	//     the persisted Domain.Mail flag AND whether any mail wiring runs:
+	//       - SUBDOMAIN: mail only when subdomain_mail=true (any path) — default OFF.
+	//       - PRIMARY: always on via UI/bulk (unchanged); the external API
+	//         (Source=="api") never auto-provisions mail — opt in with
+	//         subdomain_mail:true or POST /email/{domain}/enable-mail.
+	//     Gated SetupSubdomainMail (subdomain branch), CreateZone's setupMailServer
+	//     (new internal CreateZoneRequest.SkipMail), and the EnsureDKIMForDomain
+	//     safety-net. The handlers/frontend/bulk plumbing already carried the flag
+	//     (WHM+cpanel send subdomain_mail; bulk maps opts→req) — only the service
+	//     gate was missing. Enable-later works on every path via EnableMail.
+	//
+	//  B. cname.<domain> flat alias REMOVED everywhere. v3.1.252 dropped it from
+	//     the single-create + app SAN lists but MISSED the bulk SSL SAN
+	//     (domain_bulk_service), the project SAN/server_name builder
+	//     (project_helpers.expandImplicitAliases, also used by transfer recovery),
+	//     ensureWWWAliases, the nginx vhost server_name templates (PHP-FPM, proxy,
+	//     static, suspended — Go-template + fmt.Sprintf forms), and the bzpanel
+	//     heal-dns backfill + heal-www cert/server_name heal — all of which still
+	//     referenced a cname record that no longer gets created, so certbot kept
+	//     requesting a cname SAN that fails HTTP-01 and burns an LE failed-auth
+	//     slot. All now www-only. An operator-stored cname.<x> alias already on a
+	//     project is preserved (not stripped, not expanded). Need a cname.<domain>?
+	//     create it explicitly via the new external DNS API (v3.1.294).
+	//
+	//  Docs: openapi.yaml + docs/postman/API-Reference.md + the Postman collection
+	//  updated for the DNS endpoints, the dns:read/dns:write scopes, the
+	//  subdomain_mail field + API mail-off-by-default, and the cname removal.
+	//  New TestExpandImplicitAliases_{NoCname,PreservesOperatorCname}; full
+	//  internal/... tests + GOOS=linux build of all 4 binaries green. Not live
+	//  until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 295
+	Patch = 296
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

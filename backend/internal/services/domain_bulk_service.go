@@ -483,7 +483,7 @@ func (s *DomainService) issueBulkSSLBackground(domains []string, forceSSL bool) 
 		req := &models.IssueLetsEncryptRequest{
 			Domain:            d,
 			Email:             sslEmail,
-			AdditionalDomains: []string{"www." + d, "cname." + d},
+			AdditionalDomains: []string{"www." + d},
 		}
 		var issErr error
 		for attempt := 1; attempt <= 2; attempt++ {

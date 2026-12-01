@@ -2185,14 +2185,15 @@ func (s *TransferService) recoverProjectService(ctx context.Context, jobID strin
 // location block; instead we rely on the per-service reconcile that
 // every service's recovery step triggers.
 func buildRecoveryVhostSpec(svc *models.ProjectService) *agent.ProjectVhostSpec {
-	// Inflate alias_domains with implicit `www.<x>` + `cname.<x>` for the
+	// Inflate alias_domains with the implicit `www.<x>` variant for the
 	// primary AND every linked alias, matching what the normal create
 	// path's buildMergedVhostSpec emits (project_helpers.go). Without
 	// this, transferred services landed with the raw alias list — nginx
-	// server_name dropped www/cname coverage and certbot's SAN list
-	// missed them too, so post-migration `https://www.<d>` served the
-	// wrong cert (the precise "all details also same work with server
-	// migration time" gap the user flagged).
+	// server_name dropped www coverage and certbot's SAN list missed it
+	// too, so post-migration `https://www.<d>` served the wrong cert (the
+	// precise "all details also same work with server migration time" gap
+	// the user flagged). (v3.1.296: the legacy cname.<x> variant is no
+	// longer inflated — the cname feature was removed end-to-end.)
 	inflated := expandImplicitAliases(svc.PrimaryDomain, svc.AliasDomains)
 	spec := &agent.ProjectVhostSpec{
 		PrimaryDomain: svc.PrimaryDomain,

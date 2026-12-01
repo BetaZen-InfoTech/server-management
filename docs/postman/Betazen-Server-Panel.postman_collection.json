@@ -784,7 +784,7 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"domain\": \"acme-store.com\",\n  \"user\": \"acme\",\n  \"php_version\": \"8.2\",\n  \"environment\": \"prod\",\n  \"disk_quota_mb\": 5120,\n  \"bandwidth_limit_gb\": 100,\n  \"max_databases\": 10,\n  \"max_email_accounts\": 50,\n  \"max_subdomains\": 20,\n  \"max_apps\": 5,\n  \"registrar\": \"Namecheap\",\n  \"registered_on\": \"2024-09-01\",\n  \"expires_on\": \"2026-09-01\",\n  \"auto_renew\": true,\n  \"nameservers\": [\"ns1.betazeninfotech.com\", \"ns2.betazeninfotech.com\"]\n}"
+							"raw": "{\n  \"domain\": \"acme-store.com\",\n  \"user\": \"acme\",\n  \"php_version\": \"8.2\",\n  \"environment\": \"prod\",\n  \"subdomain_mail\": false,\n  \"disk_quota_mb\": 5120,\n  \"bandwidth_limit_gb\": 100,\n  \"max_databases\": 10,\n  \"max_email_accounts\": 50,\n  \"max_subdomains\": 20,\n  \"max_apps\": 5,\n  \"registrar\": \"Namecheap\",\n  \"registered_on\": \"2024-09-01\",\n  \"expires_on\": \"2026-09-01\",\n  \"auto_renew\": true,\n  \"nameservers\": [\"ns1.betazeninfotech.com\", \"ns2.betazeninfotech.com\"]\n}"
 						},
 						"url": {
 							"raw": "{{base_url}}/api/v1/external/domains",
@@ -803,6 +803,63 @@
 				}
 			]
 		},
+			{
+				"name": "Programmatic API · DNS records",
+				"description": "List and manage a domain's zone records. Required scopes: `dns:read` / `dns:write`. The token must own the domain. Use this to create a `cname.<domain>` alias (the legacy auto-created cname was removed in v3.1.296).",
+				"auth": {
+					"type": "bearer",
+					"bearer": [
+						{ "key": "token", "value": "{{api_token}}", "type": "string" }
+					]
+				},
+				"item": [
+					{
+						"name": "List DNS Records",
+						"request": {
+							"method": "GET",
+							"header": [],
+							"url": {
+								"raw": "{{base_url}}/api/v1/external/dns/{{tenant_domain}}",
+								"host": ["{{base_url}}"],
+								"path": ["api", "v1", "external", "dns", "{{tenant_domain}}"]
+							},
+							"description": "Lists the live zone records for the domain. Required scope: `dns:read`."
+						}
+					},
+					{
+						"name": "Create DNS Record (cname.<domain> alias)",
+						"request": {
+							"method": "POST",
+							"header": [
+								{ "key": "Content-Type", "value": "application/json" }
+							],
+							"body": {
+								"mode": "raw",
+								"raw": "{\n  \"type\": \"A\",\n  \"name\": \"cname\",\n  \"value\": \"203.0.113.10\"\n}"
+							},
+							"url": {
+								"raw": "{{base_url}}/api/v1/external/dns/{{tenant_domain}}",
+								"host": ["{{base_url}}"],
+								"path": ["api", "v1", "external", "dns", "{{tenant_domain}}"]
+							},
+							"description": "Adds a record to the domain's zone. Required scope: `dns:write`. The example creates `cname.<domain>` → server IP; use `{ \"type\": \"CNAME\", \"name\": \"cname\", \"value\": \"<domain>.\" }` to point it at the apex instead."
+						}
+					},
+					{
+						"name": "Delete DNS Record",
+						"request": {
+							"method": "DELETE",
+							"header": [],
+							"url": {
+								"raw": "{{base_url}}/api/v1/external/dns/{{tenant_domain}}/records/{{dns_record_id}}",
+								"host": ["{{base_url}}"],
+								"path": ["api", "v1", "external", "dns", "{{tenant_domain}}", "records", "{{dns_record_id}}"]
+							},
+							"description": "Deletes a record by its id (from the list/create responses). Required scope: `dns:write`."
+						}
+					}
+				]
+			},
 			{
 				"name": "Programmatic API · Guest links",
 				"description": "Mint one-time, browser-locked guest links for a single domain. Required scope: `guest:create`.",

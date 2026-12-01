@@ -900,30 +900,35 @@ func (s *SSLService) Reissue(ctx context.Context, domain string) (*models.SSLCer
 	})
 }
 
-// ensureWWWAliases adds www.<domain> and cname.<domain> to the cert's
-// additional domains when they resolve to THIS server (so the HTTP-01
-// challenge our nginx serves will pass), and omits them otherwise. This makes
-// every freshly issued cert cover www by default — the fix for "www.<domain>
-// fails with a cert error while the apex works" — without risking a whole-cert
-// failure when www isn't configured, and without fighting the Cloudflare SSL
-// path (a CF-proxied www resolves to CF, not this server, so it's skipped).
-// No-op for wildcard certs (their *.<d> SAN already covers www).
+// ensureWWWAliases adds www.<domain> to the cert's additional domains when it
+// resolves to THIS server (so the HTTP-01 challenge our nginx serves will pass),
+// and omits it otherwise. This makes every freshly issued cert cover www by
+// default — the fix for "www.<domain> fails with a cert error while the apex
+// works" — without risking a whole-cert failure when www isn't configured, and
+// without fighting the Cloudflare SSL path (a CF-proxied www resolves to CF, not
+// this server, so it's skipped). No-op for wildcard certs (their *.<d> SAN
+// already covers www).
+//
+// v3.1.296: the legacy cname.<domain> flat alias is no longer added — the
+// cname.<domain> feature was removed end-to-end (no DNS record is created for it
+// on any path), so a cname SAN would only ever fail HTTP-01 against a name that
+// doesn't resolve and burn a Let's Encrypt failed-auth slot.
 //
 // Returns the aliases it actually added so the caller can treat them as
-// BEST-EFFORT: a www/cname SAN that passes this local-resolution pre-flight can
-// still time out at Let's Encrypt's remote multi-perspective validators (a
-// single-IP self-hosted nameserver occasionally drops one probe). Because
-// certbot validates every SAN in one atomic order, that flaky alias would
-// otherwise fail the WHOLE cert — including the apex that validated fine. The
-// caller uses this list to retry apex-only when that happens, so a wobbly www
-// never blocks HTTPS on the primary domain. (Seen live: www.gsgs.easycrm4u.com
-// timing out dragged down the apex gsgs.easycrm4u.com cert.)
+// BEST-EFFORT: a www SAN that passes this local-resolution pre-flight can still
+// time out at Let's Encrypt's remote multi-perspective validators (a single-IP
+// self-hosted nameserver occasionally drops one probe). Because certbot
+// validates every SAN in one atomic order, that flaky alias would otherwise fail
+// the WHOLE cert — including the apex that validated fine. The caller uses this
+// list to retry apex-only when that happens, so a wobbly www never blocks HTTPS
+// on the primary domain. (Seen live: www.gsgs.easycrm4u.com timing out dragged
+// down the apex gsgs.easycrm4u.com cert.)
 func (s *SSLService) ensureWWWAliases(ctx context.Context, req *models.IssueLetsEncryptRequest) []string {
 	if req == nil || req.Wildcard {
 		return nil
 	}
 	var added []string
-	for _, alias := range []string{"www." + req.Domain, "cname." + req.Domain} {
+	for _, alias := range []string{"www." + req.Domain} {
 		if strings.EqualFold(strings.TrimSpace(alias), strings.TrimSpace(req.Domain)) {
 			continue
 		}

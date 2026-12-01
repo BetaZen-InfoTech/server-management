@@ -487,10 +487,21 @@ func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequ
 	if source == "" {
 		source = "manual"
 	}
-	// v3.1.252: mail is on by default for BOTH primary domains and subdomains
-	// (the create path wires the shared Betazen MX for each), so the persisted
-	// Mail flag is always true here.
-	domainHasMail := true
+	// Mail provisioning decision (v3.1.296 — re-honor the subdomain_mail opt-in
+	// that v3.1.252 had made unconditional):
+	//   - SUBDOMAIN: gets mail ONLY when req.SubdomainMail is set (on ANY path) —
+	//     default OFF, so a web-only subdomain (e.g. restaurant.example.com) no
+	//     longer gets MX/SPF/DMARC/DKIM records it never asked for.
+	//   - PRIMARY: always gets mail on the UI/bulk paths; the external API
+	//     (Source=="api") NEVER auto-provisions mail — the caller opts in via
+	//     subdomain_mail:true or the enable-mail endpoint. "Enable later" still
+	//     works on every path through the Enable Mail action (which sets Mail=true).
+	// This single flag drives BOTH the persisted Mail field AND whether the
+	// DNS/Postfix/DKIM mail wiring below actually runs, so they can never drift.
+	domainHasMail := req.SubdomainMail
+	if findParentDomain(ctx, s.db, req.Domain) == "" && source != "api" {
+		domainHasMail = true // primary domain via UI/bulk always gets mail
+	}
 	domain := models.Domain{
 		Domain:           req.Domain,
 		User:             req.User,
@@ -624,20 +635,23 @@ func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequ
 			// subdomain in OpenDKIM + Postfix and publishing MX / SPF /
 			// DMARC / DKIM records into the parent zone.
 			//
-			// ON BY DEFAULT (v3.1.252): every new subdomain gets the shared
-			// Betazen MX wired, exactly like a primary domain. SetupSubdomainMail
-			// registers the subdomain in OpenDKIM + Postfix and publishes MX
-			// (-> the shared mail host) / SPF / DMARC / DKIM into the parent zone —
-			// without the Postfix registration a bare MX record would bounce,
-			// since virtual_mailbox_domains is a static list. Reverses the
-			// v3.1.236 opt-in: the operator wanted the default MX on every new
-			// domain AND subdomain. (A per-domain disable-mail action can still
-			// remove it afterwards.)
-			if err := s.dns.SetupSubdomainMail(ctx, subPart, parentDomain, serverIP); err != nil {
-				log.Error().Err(err).Str("domain", req.Domain).
-					Msg("subdomain mail setup failed — outbound mail will be unsigned and inbound may bounce")
-				fmt.Fprintf(os.Stderr, "warning: mail setup for subdomain %s failed: %v\n", req.Domain, err)
-				warn("subdomain mail setup failed: %v (re-run from the domain's Enable Mail action)", err)
+			// OPT-IN (v3.1.296): a subdomain gets the shared Betazen MX wired ONLY
+			// when the operator asked (domainHasMail == req.SubdomainMail here).
+			// SetupSubdomainMail registers the subdomain in OpenDKIM + Postfix and
+			// publishes MX (-> the shared mail host) / SPF / DMARC / DKIM into the
+			// parent zone — without the Postfix registration a bare MX record would
+			// bounce (virtual_mailbox_domains is a static list). When mail is OFF we
+			// skip ALL of it, so a web-only subdomain stays clean (no MX/SPF/DMARC/
+			// DKIM). The operator can turn it on later via the Enable Mail action.
+			// v3.1.252 had made this unconditional; v3.1.296 restores the opt-in the
+			// subdomain_mail field + UI checkbox always advertised.
+			if domainHasMail {
+				if err := s.dns.SetupSubdomainMail(ctx, subPart, parentDomain, serverIP); err != nil {
+					log.Error().Err(err).Str("domain", req.Domain).
+						Msg("subdomain mail setup failed — outbound mail will be unsigned and inbound may bounce")
+					fmt.Fprintf(os.Stderr, "warning: mail setup for subdomain %s failed: %v\n", req.Domain, err)
+					warn("subdomain mail setup failed: %v (re-run from the domain's Enable Mail action)", err)
+				}
 			}
 		} else {
 			// Primary domain: create full DNS zone with mail server setup.
@@ -655,6 +669,9 @@ func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequ
 				ServerIP:    serverIP,
 				AdminEmail:  "hostmaster." + req.Domain,
 				Nameservers: nameservers,
+				// Primary mail-off (external API without opt-in) → don't provision
+				// the mail server / MX/SPF/DMARC/DKIM for this zone.
+				SkipMail: !domainHasMail,
 			}
 			// Pre-3.1.16 this error was discarded — a `pdnsutil
 			// create-zone` failure left the domain row stamped
@@ -740,7 +757,9 @@ func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequ
 	// either save or revoke. Mail-only customers still get the same
 	// flow, they just create their admin@ mailbox in one explicit
 	// click after Add Domain.
-	if s.email != nil {
+	// Only when this domain actually has mail — a web-only domain/subdomain
+	// (mail off) must not get DKIM keys/tables wired (v3.1.296).
+	if s.email != nil && domainHasMail {
 		s.email.EnsureDKIMForDomain(ctx, req.Domain)
 	}
 	// AdminMailboxPassword stays as a transient field on the Domain

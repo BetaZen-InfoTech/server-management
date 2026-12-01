@@ -1117,21 +1117,28 @@ func (s *ProjectService) buildMergedVhostSpec(ctx context.Context, projectIDHex,
 }
 
 // expandImplicitAliases returns the union of `aliases` with the implicit
-// `www.<name>` + `cname.<name>` variant of `primary` and every entry in
-// `aliases` that isn't already a www/cname variant. The result is the
-// shape every nginx server_name AND every Let's Encrypt SAN list MUST
-// carry so that:
+// `www.<name>` variant of `primary` and every entry in `aliases` that isn't
+// already a www variant. The result is the shape every nginx server_name AND
+// every Let's Encrypt SAN list MUST carry so that:
 //
-//   - `https://<d>`, `https://www.<d>`, `https://cname.<d>` all serve
-//     the same vhost with a cert that matches the URL bar, AND
+//   - `https://<d>` and `https://www.<d>` both serve the same vhost with a cert
+//     that matches the URL bar, AND
 //   - same holds for every operator-linked alias (`shop.example.com` →
-//     `www.shop.example.com` + `cname.shop.example.com` covered too).
+//     `www.shop.example.com` covered too).
 //
-// Recursion guard: any input already prefixed with `www.` or `cname.`
-// is left as-is — without this, calling the helper on already-expanded
-// aliases would produce `www.www.<X>` and `cname.www.<X>` entries that
-// nobody visits but that bloat the cert SAN list past Let's Encrypt's
-// 100-name limit on large multi-domain projects.
+// v3.1.296: the legacy `cname.<name>` variant is no longer added. The
+// cname.<domain> feature was removed end-to-end — no DNS record is created for
+// it on any path — so a cname SAN would only fail HTTP-01 against a name that
+// doesn't resolve (and burn a Let's Encrypt failed-auth slot). This finishes
+// what v3.1.252 started (it dropped cname from the single-create + app SAN lists
+// but missed this project path and the bulk path).
+//
+// Recursion guard: any input already prefixed with `www.` or `cname.` is left
+// as-is — without this, calling the helper on already-expanded aliases would
+// produce `www.www.<X>` entries that nobody visits but that bloat the cert SAN
+// list past Let's Encrypt's 100-name limit on large multi-domain projects. (The
+// `cname.` prefix is still skipped so any legacy cname.<X> alias already stored
+// on a project passes through untouched rather than becoming `www.cname.<X>`.)
 //
 // Exported package-private (lower-case) so the migration recovery path
 // in transfer_panel_records.go can apply the SAME rule as the normal
@@ -1154,7 +1161,6 @@ func expandImplicitAliases(primary string, aliases []string) []string {
 	}
 	if primary != "" && !strings.HasPrefix(primary, "www.") && !strings.HasPrefix(primary, "cname.") {
 		add("www." + primary)
-		add("cname." + primary)
 	}
 	// Snapshot before iterating so we don't expand newly-added entries.
 	seeds := make([]string, 0, len(set))
@@ -1169,7 +1175,6 @@ func expandImplicitAliases(primary string, aliases []string) []string {
 			continue // already handled above
 		}
 		add("www." + a)
-		add("cname." + a)
 	}
 	out := make([]string, 0, len(set))
 	for a := range set {

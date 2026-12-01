@@ -291,6 +291,8 @@ These shapes recur in many endpoints. Field tables list every persisted field; `
 |---|---|---|
 | `domain:read` | List + inspect domains | `domain.view` |
 | `domain:write` | Create / update / delete domains | `domain.create` |
+| `dns:read` | List a domain's DNS zone records | `dns.view` |
+| `dns:write` | Create / delete DNS records (e.g. a `cname.<domain>` alias) | `dns.manage` |
 | `email:read` | List mailboxes + forwarders + stats | `email.view` |
 | `email:write` | Create / delete mailboxes + forwarders | `email.manage` |
 | `email:webmail` | Mint Roundcube SSO links | `email.view` |
@@ -580,14 +582,67 @@ Recent delivery attempts across every endpoint visible to the caller.
 | `disk_quota_mb` | int |  | ≥ 0 | 0 = unlimited |
 | `bandwidth_limit_gb` | int |  | ≥ 0 | 0 = unlimited |
 | `max_databases` / `max_email_accounts` / `max_subdomains` / `max_apps` | int |  | ≥ 0 | 0 = unlimited |
+| `dns_provider` | string |  | `cloudflare` · `powerdns` | DNS backend; empty = panel default (usually `powerdns`) |
+| `subdomain_mail` | bool |  | default `false` | Provision mail (MX/SPF/DKIM/DMARC + Postfix/OpenDKIM). **Via the API, mail is OFF by default for everything you create** — the API never auto-provisions mail. Set `true` to provision at create time, or enable later with `POST /email/{domain}/enable-mail`. |
 | `registrar` | string |  | | Free text (e.g. `Namecheap`) |
 | `registered_on` | string |  | RFC3339 or `YYYY-MM-DD` | |
 | `expires_on` | string |  | RFC3339 or `YYYY-MM-DD` | |
 | `auto_renew` | bool |  | default `false` | |
 
+**Mail is opt-in on the API.** Unlike the panel UI (where a primary domain always gets mail), a domain created through this endpoint — primary **or** subdomain — gets **no** mail records unless you pass `subdomain_mail: true` or later call the enable-mail endpoint. This keeps integrations explicit: a web-only domain stays clean (no MX/SPF/DMARC/DKIM).
+
+> **`cname.<domain>` removed (v3.1.296).** The legacy auto-created `cname.<domain>` flat alias no longer exists on any path (create / bulk / API / heal / transfer). If you need a `cname.<domain>` (or any other) record, create it explicitly with the DNS endpoint below.
+
 **Response — 201 Created** — single [`Domain`](#domain).
 
-**Side effects** — creates the home directory (`/home/<user>/domains/<domain>/public_html`), PHP-FPM pool, nginx vhost (HTTP-only initially), DNS zone (when delegated), sets disk quota (if provided). Fires `domain.created` webhook event.
+**Side effects** — creates the home directory (`/home/<user>/domains/<domain>/public_html`), PHP-FPM pool, nginx vhost (HTTP-only initially), DNS zone / records (A + `www` CNAME; mail records only when opted in), sets disk quota (if provided). Fires `domain.created` webhook event.
+
+---
+
+## 7-dns. Programmatic API · DNS records
+
+**Base** — `/api/v1/external/dns/{domain}`. **Auth** — API token bearer. The token must own `{domain}` (per-domain ownership enforced, same as SSL/Email).
+
+### GET `/api/v1/external/dns/{domain}`
+
+**Required scope** — `dns:read`. Returns the live zone records for the domain (array of [`DNSRecord`](#dnsrecord)).
+
+### POST `/api/v1/external/dns/{domain}`
+
+**Required scope** — `dns:write`. Adds a record to the domain's zone.
+
+**Request body**
+
+| Field | Type | Required | Description |
+|---|---|:---:|---|
+| `type` | string | ✓ | `A` `AAAA` `CNAME` `MX` `TXT` `NS` `SRV` `CAA` … (`DMARC`/`SPF` are TXT aliases) |
+| `name` | string | ✓ | Zone-relative label (`@` = apex). An FQDN inside the zone is canonicalised. |
+| `value` | string | ✓ | Record value |
+| `ttl` | int |  | Defaults per-type when omitted |
+| `priority` | int |  | MX / SRV priority |
+
+**Create a `cname.<domain>` alias** (the common case this unblocks):
+
+```json
+{ "type": "A", "name": "cname", "value": "<server-ip>" }
+```
+or point it at the apex:
+```json
+{ "type": "CNAME", "name": "cname", "value": "<domain>." }
+```
+
+**Response — 201 Created** — the created [`DNSRecord`](#dnsrecord).
+
+### DELETE `/api/v1/external/dns/{domain}/records/{id}`
+
+**Required scope** — `dns:write`. Removes the record by its `id` (from the list/create responses).
+
+**Errors (all DNS endpoints)**
+
+| Status | When |
+|---|---|
+| 400 | Invalid record (bad type/value, or exact duplicate) |
+| 403 | Token lacks the `dns:*` scope, or does not own `{domain}` |
 
 **Errors**
 
