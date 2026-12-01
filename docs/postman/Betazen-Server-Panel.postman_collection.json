@@ -900,7 +900,7 @@
 									"guest-links"
 								]
 							},
-							"description": "Returns a one-time login URL (`data.url`) for the domain — redirect the end-user to it. 30-minute window from first open, locked to the first browser. Main domain → Email + DNS; subdomain → Email only. The three limits are optional."
+							"description": "Returns a one-time login URL (`data.url`) for the domain — redirect the end-user to it. 30-minute window from first open, locked to the first browser. Main domain → Email + DNS; subdomain → Email only. The three limits are optional. `max_mailboxes`: omit → 5; an explicit 0 is honoured (email-less link); if the domain has no mail server (mail off — a hosting-only/app domain) it is forced to 0 and the guest sees an 'email unavailable' notice."
 						}
 					}
 				]
@@ -1457,7 +1457,7 @@
 								"mailboxes"
 							]
 						},
-						"description": "Creates the mailbox at `john@{{tenant_domain}}`. Provisions the maildir, writes a SHA512-CRYPT line into `/etc/dovecot/users`, and adds the Postfix virtual-mailbox map entry."
+						"description": "Creates the mailbox at `john@{{tenant_domain}}`. Provisions the maildir, writes a SHA512-CRYPT line into `/etc/dovecot/users`, and adds the Postfix virtual-mailbox map entry. Precondition: mail must be enabled on the domain — a mail-off domain (the default for API-created domains, and any hosting-only/app domain) is rejected with 400. Enable mail first via POST /email/{domain}/enable-mail (or create with subdomain_mail: true). Same rule applies to forwarders."
 					}
 				},
 				{

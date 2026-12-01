@@ -16,6 +16,7 @@ import {
 interface Session {
   domain: string;
   link_type: "email" | "email_dns";
+  mail_enabled: boolean;
   max_mailboxes: number;
   default_quota_mb: number;
   default_send_per_hour: number;
@@ -134,7 +135,11 @@ export default function GuestLinkPage() {
         )}
 
         {tab === "email" || !showDns ? (
-          <EmailPanel session={s} onCount={(n) => setSession((p) => (p ? { ...p, mailbox_count: n } : p))} />
+          s.mail_enabled === false ? (
+            <MailUnavailable />
+          ) : (
+            <EmailPanel session={s} onCount={(n) => setSession((p) => (p ? { ...p, mailbox_count: n } : p))} />
+          )
         ) : (
           <DnsPanel domain={s.domain} />
         )}
@@ -173,6 +178,24 @@ function TabButton({ active, onClick, icon, label }: { active: boolean; onClick:
     >
       {icon} {label}
     </button>
+  );
+}
+
+// ---- Mail-unavailable notice ---------------------------------------------
+// Shown for a hosting-only (mail-off) domain so the guest surface never offers
+// a mailbox that the server would refuse to create.
+function MailUnavailable() {
+  return (
+    <Card>
+      <div className="p-8 text-center space-y-2">
+        <Mail size={28} className="mx-auto text-panel-muted" />
+        <h2 className="font-semibold">Email isn't available for this domain</h2>
+        <p className="text-sm text-panel-muted max-w-md mx-auto">
+          This domain is set up for hosting only — no mail server is configured, so
+          mailboxes and forwarders can't be created here.
+        </p>
+      </div>
+    </Card>
   );
 }
 

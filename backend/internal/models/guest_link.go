@@ -67,10 +67,13 @@ const (
 )
 
 // MintGuestLinkRequest is the body posted to POST /api/v1/external/guest-links.
-// Only Domain is required; the three limits default to sane values when zero.
+// Only Domain is required. DefaultQuotaMB / DefaultSendPerHour default to sane
+// values when zero. MaxMailboxes is a POINTER so an explicit 0 ("no mailboxes")
+// is distinguishable from "unset" (→ default 5): sending a plain int meant 0 was
+// silently coerced to 5, so an integrator could never mint an email-less link.
 type MintGuestLinkRequest struct {
 	Domain             string `json:"domain" validate:"required"`
-	MaxMailboxes       int    `json:"max_mailboxes"`
+	MaxMailboxes       *int   `json:"max_mailboxes"`
 	DefaultQuotaMB     int    `json:"default_quota_mb"`
 	DefaultSendPerHour int    `json:"default_send_per_hour"`
 }

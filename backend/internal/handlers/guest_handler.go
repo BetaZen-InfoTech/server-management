@@ -105,6 +105,7 @@ func (h *GuestHandler) Session(c *fiber.Ctx) error {
 	return response.Success(c, fiber.Map{
 		"domain":                link.Domain,
 		"link_type":             link.LinkType,
+		"mail_enabled":          h.email.DomainMailEnabled(c.UserContext(), link.Domain),
 		"max_mailboxes":         link.MaxMailboxes,
 		"default_quota_mb":      link.DefaultQuotaMB,
 		"default_send_per_hour": link.DefaultSendPerHour,

@@ -276,7 +276,7 @@ components:
       required: [domain]
       properties:
         domain:                { type: string, example: "acme-store.com" }
-        max_mailboxes:         { type: integer, default: 5, description: "Max mailboxes the guest may have on the domain" }
+        max_mailboxes:         { type: integer, default: 5, description: "Max mailboxes the guest may create. Unset → 5; an explicit 0 is honoured (email-less link). If the domain has no mail server (mail off — a hosting-only/app domain), this is forced to 0 regardless and the guest sees an 'email unavailable' notice." }
         default_quota_mb:      { type: integer, default: 1024, description: "Storage quota applied to mailboxes the guest creates" }
         default_send_per_hour: { type: integer, default: 200, description: "Hourly send limit applied to mailboxes the guest creates" }
 
@@ -996,7 +996,7 @@ paths:
       summary: Current guest session (domain, limits, usage, countdown)
       security: [{ guestCookie: [] }]
       responses:
-        "200": { description: "{ domain, link_type, max_mailboxes, default_quota_mb, default_send_per_hour, mailbox_count, window_expires_at }" }
+        "200": { description: "{ domain, link_type, mail_enabled, max_mailboxes, default_quota_mb, default_send_per_hour, mailbox_count, window_expires_at }. `mail_enabled` is false for a hosting-only (mail-off) domain — the UI then hides the email surface." }
         "401": { description: No / expired session }
   /api/v1/guest/logout:
     post:
@@ -1025,7 +1025,9 @@ paths:
       description: >-
         `email` may be a bare local part ("info") or a full address in the
         session domain. Rejected with 403 once the link's `max_mailboxes` cap
-        is reached. Quota + hourly send-limit are forced to the link defaults.
+        is reached (a mail-off domain mints the link with a cap of 0, so no
+        mailbox can be created). Also rejected with 400 if the domain has no
+        mail server. Quota + hourly send-limit are forced to the link defaults.
       security: [{ guestCookie: [] }]
       requestBody:
         required: true
@@ -1241,7 +1243,14 @@ paths:
     post:
       tags: [External — Email]
       summary: Create a mailbox
-      description: "Required scope: `email:write`."
+      description: >-
+        Required scope: `email:write`.
+        **Precondition — mail must be enabled on the domain.** A domain with no
+        mail server (mail off — the default for API-created domains, and any
+        hosting-only/app domain) is rejected with 400; the mailbox would be a
+        silently dead account (no MX, not a virtual mailbox domain). Enable mail
+        first via `POST /email/{domain}/enable-mail` (or create the domain with
+        `subdomain_mail: true`), then create the mailbox.
       security: [{ bearerApiToken: [] }]
       parameters:
         - in: path

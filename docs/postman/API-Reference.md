@@ -674,7 +674,7 @@ The link type is auto-derived from whether the domain is a subdomain of a panel-
 | Field | Type | Required | Default | Description |
 |---|---|:---:|---|---|
 | `domain` | string | ✓ | | The single domain the link manages (must be in the token's tenant) |
-| `max_mailboxes` | int |  | `5` | Max mailboxes the guest may create on the domain |
+| `max_mailboxes` | int |  | `5` | Max mailboxes the guest may create. Omit → `5`; an explicit `0` is honoured (email-less link). **If the domain has no mail server (mail off — a hosting-only/app domain) this is forced to `0`** and the guest sees an "email unavailable" notice. |
 | `default_quota_mb` | int |  | `1024` | Storage quota applied to mailboxes the guest creates |
 | `default_send_per_hour` | int |  | `200` | Hourly send limit applied to mailboxes the guest creates |
 
@@ -714,10 +714,10 @@ Opens the link. Body `{ "token": "gst_…" }`. The **first** successful call bin
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/v1/guest/session` | `{ domain, link_type, max_mailboxes, default_quota_mb, default_send_per_hour, mailbox_count, window_expires_at }` |
+| `GET` | `/api/v1/guest/session` | `{ domain, link_type, mail_enabled, max_mailboxes, default_quota_mb, default_send_per_hour, mailbox_count, window_expires_at }`. `mail_enabled` is `false` for a hosting-only (mail-off) domain — the UI then hides the email surface. |
 | `POST` | `/api/v1/guest/logout` | Clears the session cookies |
 | `GET` | `/api/v1/guest/mailboxes` | List mailboxes for the domain |
-| `POST` | `/api/v1/guest/mailboxes` | Create — `{ email, password }`. Domain forced; quota + send-limit from the link; 403 once `max_mailboxes` is hit |
+| `POST` | `/api/v1/guest/mailboxes` | Create — `{ email, password }`. Domain forced; quota + send-limit from the link; 403 once `max_mailboxes` is hit (a mail-off domain mints the link with a cap of `0`, so none can be created); 400 if the domain has no mail server |
 | `PATCH` | `/api/v1/guest/mailboxes/{addr}` | Update `quota_mb` / `send_limit_per_hour` / `password` |
 | `DELETE` | `/api/v1/guest/mailboxes/{addr}` | Delete a mailbox |
 | `POST` | `/api/v1/guest/mailboxes/{addr}/password` | Reset password — `{ password }` |
@@ -940,6 +940,8 @@ Per-domain failures do **not** abort the batch, and ownership is enforced per do
 ### POST `/api/v1/external/email/{domain}/mailboxes`
 
 **Required scope** — `email:write`.
+
+> **Precondition — mail must be enabled on the domain.** A domain with no mail server (mail off — the default for API-created domains, and any hosting-only/app domain) is **rejected with 400**; the mailbox would be a silently dead account (no MX, not a virtual mailbox domain). Enable mail first with [`POST /email/{domain}/enable-mail`](#post-apiv1externalemaildomainenable-mail) (or create the domain with `subdomain_mail: true`), then create the mailbox. Same rule applies to forwarders.
 
 **Request body**
 

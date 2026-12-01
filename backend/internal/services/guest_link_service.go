@@ -81,6 +81,28 @@ func (s *GuestLinkService) ensureIndexes(ctx context.Context) {
 	})
 }
 
+// resolveGuestMailboxCap computes the effective mailbox cap for a guest link.
+//   - requested == nil  → "unset" → default 5.
+//   - requested == &0   → honoured as 0 ("no mailboxes"). Historically a plain
+//     int 0 was coerced to 5, so an email-less link was impossible to mint.
+//   - negative          → clamped to 0.
+//   - mailEnabled false  → forced to 0 regardless: a domain with no mail server
+//     (an app / opted-out domain) can't have working mailboxes, so the guest
+//     surface must not offer any — consistent with the CreateMailbox guard.
+func resolveGuestMailboxCap(requested *int, mailEnabled bool) int {
+	cap := 5
+	if requested != nil {
+		cap = *requested
+		if cap < 0 {
+			cap = 0
+		}
+	}
+	if !mailEnabled {
+		cap = 0
+	}
+	return cap
+}
+
 // Mint creates a guest link for one domain. The minting token's scope fences
 // it to its own tenant; the domain must exist in the panel. Main-vs-subdomain
 // is decided here (frozen on the row) so a later zone change can't flip it.
@@ -100,6 +122,7 @@ func (s *GuestLinkService) Mint(ctx context.Context, scope *CallerScope, req mod
 	}
 	var domRow struct {
 		User string `bson:"user"`
+		Mail bool   `bson:"mail"`
 	}
 	if err := s.db.Collection(database.ColDomains).FindOne(ctx, bson.M{"domain": domain}).Decode(&domRow); err != nil {
 		return nil, fmt.Errorf("guest link: domain %q not found", domain)
@@ -120,11 +143,11 @@ func (s *GuestLinkService) Mint(ctx context.Context, scope *CallerScope, req mod
 		linkType = models.GuestLinkTypeEmail
 	}
 
-	// Limit defaults — accept what the integrator sent, fill sane floors.
-	maxMb := req.MaxMailboxes
-	if maxMb <= 0 {
-		maxMb = 5
-	}
+	// Mailbox cap — an explicit 0 means "no mailboxes" and is honoured; an unset
+	// value (nil) defaults to 5; a mail-off domain forces 0 (see helper). This is
+	// what lets an integrator mint an email-less link, and keeps a guest link from
+	// offering a mailbox that CreateMailbox would now refuse on a mail-off domain.
+	maxMb := resolveGuestMailboxCap(req.MaxMailboxes, domRow.Mail)
 	quota := req.DefaultQuotaMB
 	if quota <= 0 {
 		quota = 1024

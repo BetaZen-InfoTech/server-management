@@ -515,6 +515,20 @@ func (s *EmailService) GetMailbox(ctx context.Context, id string) (*models.Mailb
 	return &mailbox, nil
 }
 
+// DomainMailEnabled reports whether a domain is wired for mail — its persisted
+// Mail flag. False for mail-off (app / opted-out) domains and for domains the
+// panel doesn't manage. The guest Session uses it to hide the email surface for
+// hosting-only domains; the mailbox/forwarder create paths enforce the same rule
+// inline so a dead account can never be minted.
+func (s *EmailService) DomainMailEnabled(ctx context.Context, domain string) bool {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	var dom models.Domain
+	if err := s.db.Collection(database.ColDomains).FindOne(ctx, bson.M{"domain": domain}).Decode(&dom); err != nil {
+		return false
+	}
+	return dom.Mail
+}
+
 func (s *EmailService) CreateMailbox(ctx context.Context, req *models.CreateMailboxRequest) (*models.Mailbox, error) {
 	// Normalise email to lowercase + trimmed at the create boundary so
 	// every downstream lookup (programmatic API, webmail SSO, send-test,
@@ -547,10 +561,27 @@ func (s *EmailService) CreateMailbox(ctx context.Context, req *models.CreateMail
 	var maildir string
 	domCol := s.db.Collection(database.ColDomains)
 	var dom models.Domain
-	if err := domCol.FindOne(ctx, bson.M{"domain": domain}).Decode(&dom); err == nil && dom.User != "" {
+	domFound := domCol.FindOne(ctx, bson.M{"domain": domain}).Decode(&dom) == nil
+	if domFound && dom.User != "" {
 		maildir = fmt.Sprintf("/home/%s/mail/%s/%s", dom.User, domain, localPart)
 	} else {
 		maildir = fmt.Sprintf("/var/vmail/%s/%s", domain, localPart)
+	}
+
+	// Mail-off guard. A domain only has a working mail server (MX/SPF/DKIM +
+	// Postfix virtual_mailbox_domains registration) once its persisted Mail flag
+	// is set — primary domains get it at add time, subdomains only on opt-in /
+	// Enable Mail, and API-added domains never until explicitly enabled. The panel
+	// would otherwise happily create a mailbox ROW on a mail-off domain: a silently
+	// dead account (no MX, not a virtual mailbox domain) that can never send or
+	// receive — the exact footgun an operator hit on an app / opted-out domain.
+	// Refuse it here, the single service choke point that gates single-create, bulk
+	// upload, the programmatic API, and guest links alike, so the "no mail on app
+	// domains" rule is enforced from our side rather than silently ignored. The
+	// operator turns mail on first (Enable Mail / subdomain_mail:true), then adds
+	// the mailbox. Unknown-to-panel domains keep the legacy /var/vmail fallback.
+	if domFound && !dom.Mail {
+		return nil, fmt.Errorf("mail is not enabled for %q — enable mail for this domain before adding a mailbox", domain)
 	}
 
 	// Create maildir
@@ -1023,6 +1054,17 @@ func (s *EmailService) CreateForwarder(ctx context.Context, fwd *models.EmailFor
 	for _, d := range fwd.Destinations {
 		if d != "" && !validator.IsSafeEmail(d) {
 			return nil, fmt.Errorf("invalid forwarder destination %q", d)
+		}
+	}
+
+	// Mail-off guard — a forwarder on a domain with no mail server has no local
+	// delivery path, so it is as dead as a mailbox there. Same single-choke-point
+	// rule as CreateMailbox: refuse on a known-but-mail-off domain (an unknown
+	// domain keeps the legacy behaviour so nothing pre-existing breaks).
+	if fwd.Domain != "" {
+		var fdom models.Domain
+		if err := s.db.Collection(database.ColDomains).FindOne(ctx, bson.M{"domain": fwd.Domain}).Decode(&fdom); err == nil && !fdom.Mail {
+			return nil, fmt.Errorf("mail is not enabled for %q — enable mail for this domain before adding a forwarder", fwd.Domain)
 		}
 	}
 

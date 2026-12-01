@@ -9677,9 +9677,38 @@ const (
 	// New models.Bulk{EnableMailRequest,EnableMailByNameRequest,MailItem,
 	// MailResponse}. internal/{services,handlers} tests + GOOS=linux server &
 	// bzpanel build green. Not live until bzpanel deploy.
+	//
+	// v3.1.298 — FIX: enforce "no mail on app / opted-out domains" from our side +
+	// honour an email-less guest link. Two panel behaviours were quietly producing
+	// dead email accounts:
+	//   1. EmailService.CreateMailbox created a mailbox ROW on a domain with mail
+	//      OFF — no MX, not a Postfix virtual_mailbox_domain — so the account could
+	//      never send or receive. It gated nothing. Now it (and CreateForwarder)
+	//      REFUSE a known-but-mail-off domain with a clear "enable mail first"
+	//      error. This is the single service choke point, so it covers the UI
+	//      single-create, bulk upload, the programmatic API, AND guest links at
+	//      once. Primary domains added via UI/bulk are always Mail=true; API-added
+	//      and opted-out subdomains are mail-off until Enable Mail / subdomain_mail
+	//      — so the operator turns mail on (v3.1.297), then adds the mailbox.
+	//      Unknown-to-panel domains keep the legacy /var/vmail fallback untouched.
+	//      v3.1.89 removed the internal admin@ auto-create, so no setup path is
+	//      affected.
+	//   2. Guest-link max_mailboxes:0 was silently coerced to 5 (if maxMb<=0 → 5),
+	//      so an integrator could never mint an email-less link and an app-domain
+	//      guest login always offered ≥1 (dead) mailbox. MintGuestLinkRequest
+	//      .MaxMailboxes is now *int: unset → 5, explicit 0 honoured, negative
+	//      clamps to 0 — AND a mail-off domain FORCES the cap to 0 regardless
+	//      (resolveGuestMailboxCap, unit-tested). The guest Session now returns
+	//      mail_enabled; GuestLinkPage shows an "Email isn't available for this
+	//      domain" notice instead of the mailbox/forwarder UI when mail is off.
+	// Docs: openapi.yaml + API-Reference.md + Postman updated for the mailbox
+	// mail-enabled precondition (400) and the guest-link 0 / mail-off semantics.
+	// New services.EmailService.DomainMailEnabled. TestResolveGuestMailboxCap +
+	// full internal/... tests + GOOS=linux all-4-binaries build + cpanel tsc green.
+	// Not live until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 297
+	Patch = 298
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The
