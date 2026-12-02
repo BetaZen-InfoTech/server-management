@@ -907,7 +907,38 @@ The `:domain` path scope means every per-domain request is namespaced. Mailbox a
 
 Provisions the mail server for the domain — MX / SPF / DKIM / DMARC records + Postfix/OpenDKIM registration. This is the **post-create step** for a domain added mail-off: via the API, mail is OFF by default (see `subdomain_mail` on Create Domain), so you call this (or pass `subdomain_mail: true` at create) before adding mailboxes. Idempotent — calling it on a domain that already has mail is a no-op success.
 
+**Works even when the domain's DNS is managed elsewhere.** If the panel holds no DNS zone for the domain (DNS lives on Cloudflare / the registrar / another host), mail is still wired locally (Postfix + OpenDKIM) and you publish the records from [`GET /email/{domain}/dns-setup`](#get-apiv1externalemaildomaindns-setup) at whatever provider is authoritative.
+
 **Response — 200** — `{ "domain": "...", "mail": true }`.
+
+### GET `/api/v1/external/email/{domain}/dns-setup`
+
+**Required scope** — `email:read`. **Read-only.**
+
+Returns the DNS records to publish **wherever this domain's DNS is managed**, plus the mail-client (IMAP/SMTP) settings. This is the answer to *"my mailboxes are hosted on the panel but the domain's DNS / main server is elsewhere — what DNS do I tell them to set up?"*. Mailboxes work on the panel regardless of where DNS lives; these records make inbound delivery (MX → the shared mail host) and outbound authentication (SPF / DKIM / DMARC) work. The DKIM record `value` is empty until mail is enabled (or the first mailbox is created) — enable mail, then re-read. Records with `required: false` are informational (e.g. the shared mail host's own A record, which Betazen already publishes).
+
+**Response — 200** (abridged)
+
+```json
+{ "data": {
+  "domain": "acme.com",
+  "mail_host": "mailmx.betazeninfotech.com",
+  "dns_managed_here": false, "delegated": false, "mail_enabled": true,
+  "records": [
+    { "purpose": "MX",   "type": "MX",  "host": "@", "value": "mailmx.betazeninfotech.com", "priority": 10, "ttl": 3600, "required": true,  "note": "..." },
+    { "purpose": "SPF",  "type": "TXT", "host": "@", "value": "v=spf1 a:mailmx.betazeninfotech.com ~all", "ttl": 3600, "required": true,  "note": "..." },
+    { "purpose": "DKIM", "type": "TXT", "host": "mail._domainkey", "value": "v=DKIM1; k=rsa; p=...", "ttl": 3600, "required": true },
+    { "purpose": "DMARC","type": "TXT", "host": "_dmarc", "value": "v=DMARC1; p=none; rua=mailto:admin@acme.com", "ttl": 3600, "required": false, "note": "..." }
+  ],
+  "client_settings": {
+    "incoming_host": "mailmx.betazeninfotech.com", "imap_port": 993, "imap_security": "SSL/TLS",
+    "pop3_port": 995, "pop3_security": "SSL/TLS",
+    "outgoing_host": "mailmx.betazeninfotech.com", "smtp_port": 587, "smtp_security": "STARTTLS",
+    "username": "you@acme.com", "auth_required": true
+  },
+  "summary": "Add the MX, SPF and DKIM records at whatever service manages DNS for acme.com ..."
+} }
+```
 
 ### POST `/api/v1/external/email/bulk-enable-mail`
 

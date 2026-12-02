@@ -238,6 +238,10 @@ func RegisterWHMRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database, h
 	// Shared mail host every mailbox connects to (incoming/outgoing server) — the
 	// single host that carries the valid IMAP/POP3/SMTP cert, shown in the UI.
 	email.Get("/mail-hostname", middleware.RequirePermission("email.view"), h.Email.MailHostname)
+	// Mail DNS setup — the records to publish (wherever the domain's DNS is
+	// managed) + mail-client (IMAP/SMTP) settings. Static 2-segment path, so it
+	// never collides with the single-segment /:id mailbox routes.
+	email.Get("/dns-setup/:domain", middleware.RequirePermission("email.view"), h.Email.MailDNSSetup)
 	email.Post("/", middleware.RequirePermission("email.create"), h.Email.CreateMailbox)
 	// Mail log — structured, source-agnostic per-message log capturing
 	// EVERY message Postfix touches: webmail, SMTP submission (587/465),

@@ -1820,6 +1820,31 @@ func (s *EmailService) EnsureMailHook(ctx context.Context, callbackURL string) (
 //
 // Also keeps trusted.hosts in sync so OpenDKIM treats the domain as
 // one of its own (required for signing to happen at all).
+// RegisterLocalMailDomain wires the DNS-INDEPENDENT half of mail setup for a
+// domain: OpenDKIM signing (generates the key if missing) + Postfix
+// virtual_mailbox_domains registration so inbound mail for the domain is accepted
+// and routed to local virtual mailboxes. It does NOT touch DNS, so it works even
+// when the domain's DNS/nameservers are managed elsewhere (Cloudflare, the
+// registrar, another host). Enable-Mail uses it as the fallback when the domain
+// has no PowerDNS zone to publish records into — the operator then publishes the
+// records from MailDNSSetup wherever their DNS actually lives. Idempotent.
+func (s *EmailService) RegisterLocalMailDomain(ctx context.Context, domain string) error {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if !validator.IsSafeDNSName(domain) {
+		return fmt.Errorf("invalid domain name %q", domain)
+	}
+	// Postfix: accept inbound mail for this domain (virtual_mailbox_domains is a
+	// hash: map, so each line is `<domain> OK`). Idempotent grep-guard.
+	agent.RunCommand(ctx, "bash", "-c", fmt.Sprintf(
+		"grep -qE '^%s( |\t)' /etc/postfix/virtual_mailbox_domains 2>/dev/null || echo '%s OK' >> /etc/postfix/virtual_mailbox_domains",
+		strings.ReplaceAll(domain, ".", "\\."), domain))
+	agent.RunCommand(ctx, "postmap", "/etc/postfix/virtual_mailbox_domains")
+	// OpenDKIM: generate + register a signing key (or reuse a parent's).
+	s.EnsureDKIMForDomain(ctx, domain)
+	agent.RunCommand(ctx, "systemctl", "reload", "postfix")
+	return nil
+}
+
 func (s *EmailService) EnsureDKIMForDomain(ctx context.Context, domain string) {
 	domain = strings.TrimSpace(strings.ToLower(domain))
 	if domain == "" {

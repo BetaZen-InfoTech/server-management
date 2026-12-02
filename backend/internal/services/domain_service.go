@@ -1002,13 +1002,30 @@ func (s *DomainService) enableMailFor(ctx context.Context, d *models.Domain) (*m
 		return nil, fmt.Errorf("DNS service is not available")
 	}
 	serverIP := s.cfg.ServerIP
-	if parent := findParentDomain(ctx, s.db, d.Domain); parent != "" {
+	parent := findParentDomain(ctx, s.db, d.Domain)
+	// Decide which mail-setup path applies by whether the panel is authoritative:
+	//   - panel-managed subdomain (parent zone here) → SetupSubdomainMail
+	//   - primary with its own PowerDNS zone        → EnsurePrimaryMail
+	//   - neither (DNS lives elsewhere — Cloudflare / registrar / another host) →
+	//     wire mail LOCALLY only (Postfix + OpenDKIM) and let the operator publish
+	//     the records from MailDNSSetup at their real DNS provider. Without this
+	//     fallback, Enable-Mail errored "no DNS zone" and — with the v3.1.298
+	//     mail-off guard — an external-DNS domain could never get a mailbox.
+	switch {
+	case parent != "" && s.dns.zoneExists(ctx, parent):
 		subPart := strings.TrimSuffix(d.Domain, "."+parent)
 		if err := s.dns.SetupSubdomainMail(ctx, subPart, parent, serverIP); err != nil {
 			return nil, fmt.Errorf("subdomain mail setup failed: %w", err)
 		}
-	} else {
+	case parent == "" && s.dns.zoneExists(ctx, d.Domain):
 		if err := s.dns.EnsurePrimaryMail(ctx, d.Domain, serverIP); err != nil {
+			return nil, fmt.Errorf("mail setup failed: %w", err)
+		}
+	default:
+		if s.email == nil {
+			return nil, fmt.Errorf("mail setup failed: no DNS zone for %q and email service unavailable", d.Domain)
+		}
+		if err := s.email.RegisterLocalMailDomain(ctx, d.Domain); err != nil {
 			return nil, fmt.Errorf("mail setup failed: %w", err)
 		}
 	}

@@ -1348,7 +1348,29 @@
 								"enable-mail"
 							]
 						},
-						"description": "Provisions the mail server (MX/SPF/DKIM/DMARC + Postfix/OpenDKIM) for the domain. Required scope: email:write. Post-create step for a domain added mail-off (API mail is OFF by default). Idempotent. Add mailboxes afterwards."
+						"description": "Provisions the mail server (MX/SPF/DKIM/DMARC + Postfix/OpenDKIM) for the domain. Required scope: email:write. Post-create step for a domain added mail-off (API mail is OFF by default). Idempotent. Works even when the domain's DNS is managed elsewhere (wires mail locally; publish the records from the Mail DNS Setup endpoint at your DNS provider). Add mailboxes afterwards."
+					}
+				},
+				{
+					"name": "Mail DNS Setup (records to publish)",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{base_url}}/api/v1/external/email/{{tenant_domain}}/dns-setup",
+							"host": [
+								"{{base_url}}"
+							],
+							"path": [
+								"api",
+								"v1",
+								"external",
+								"email",
+								"{{tenant_domain}}",
+								"dns-setup"
+							]
+						},
+						"description": "Read-only. Required scope: email:read. Returns the DNS records (MX/SPF/DKIM/DMARC + informational mail-host A) to publish WHEREVER this domain's DNS is managed, plus the IMAP/SMTP mail-client settings. Answers 'my mailboxes are on the panel but the domain's DNS is elsewhere — what DNS do I tell them to set up?'. The DKIM value is empty until mail is enabled or the first mailbox is created."
 					}
 				},
 				{

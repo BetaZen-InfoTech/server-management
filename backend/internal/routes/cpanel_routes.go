@@ -130,6 +130,10 @@ func RegisterCPanelRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database
 	cpanel.Get("/email", h.Email.ListMailboxes)
 	// Shared mail host every mailbox connects to (the host with the valid cert).
 	cpanel.Get("/email/mail-hostname", h.Email.MailHostname)
+	// Mail DNS setup — records to publish (wherever this domain's DNS is managed)
+	// + mail-client (IMAP/SMTP) settings. Tenant-scoped in the service. Static
+	// segment, so it never matches the /email/:id mailbox route.
+	cpanel.Get("/email/dns-setup/:domain", h.Email.MailDNSSetup)
 	cpanel.Post("/email", h.Email.CreateMailbox)
 	// Mail log — same structured, source-agnostic feed as WHM, but the
 	// service scopes rows to the caller's tenant domains. STATIC paths

@@ -134,6 +134,22 @@ func (h *ProgrammaticHandler) ListDNSRecords(c *fiber.Ctx) error {
 	return response.Success(c, records)
 }
 
+// MailDNSSetup (GET /api/v1/external/email/:domain/dns-setup, scope email:read)
+// returns the DNS records to publish — wherever the domain's DNS is managed — for
+// panel-hosted mail to work, plus the mail-client (IMAP/SMTP) connection settings.
+// Read-only; the perfect call for an integrator that provisions a mailbox on the
+// panel while the domain's DNS lives on another provider.
+func (h *ProgrammaticHandler) MailDNSSetup(c *fiber.Ctx) error {
+	if h.dns == nil {
+		return response.InternalError(c, "dns service unavailable")
+	}
+	setup, err := h.dns.MailDNSSetup(c.UserContext(), c.Params("domain"))
+	if err != nil {
+		return response.BadRequest(c, err.Error(), nil)
+	}
+	return response.Success(c, setup)
+}
+
 // CreateDNSRecord (POST /api/v1/external/dns/:domain, scope dns:write) adds a
 // record to the caller's zone. Body is the same models.CreateRecordRequest the
 // panel uses, so e.g. {"type":"A","name":"cname","value":"<server-ip>"} or

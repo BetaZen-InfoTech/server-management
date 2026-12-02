@@ -14,7 +14,14 @@ import (
 type EmailHandler struct {
 	service  *services.EmailService
 	mailHost func() string
+	dns      *services.DNSService
 }
+
+// SetDNSService wires the DNS service so the Email page can produce the
+// "publish these DNS records wherever your DNS is managed" bundle (MailDNSSetup)
+// — the answer to "my mailboxes are on the panel but the domain's DNS is
+// elsewhere; what do I tell them to set up?". Wired in main.go.
+func (h *EmailHandler) SetDNSService(d *services.DNSService) { h.dns = d }
 
 // SetMailHostResolver wires the panel's configured shared mail hostname
 // (mailHostFQDN, e.g. "mailmx.betazeninfotech.com") so the mailbox UI can show
@@ -33,6 +40,28 @@ func (h *EmailHandler) MailHostname(c *fiber.Ctx) error {
 		}
 	}
 	return response.Success(c, fiber.Map{"mail_hostname": host})
+}
+
+// MailDNSSetup returns the DNS records to publish (wherever the domain's DNS is
+// managed) plus the mail-client connection settings for a panel-hosted mail
+// domain. GET /{whm,cpanel}/email/dns-setup/:domain. Read-only. Tenant-scoped:
+// a vendor can only read their own domains (AssertOwnsDomain is a no-op for the
+// owner / super-admin).
+func (h *EmailHandler) MailDNSSetup(c *fiber.Ctx) error {
+	if h.dns == nil {
+		return response.InternalError(c, "DNS service not available")
+	}
+	domain := strings.ToLower(strings.TrimSpace(c.Params("domain")))
+	if domain == "" {
+		return response.BadRequest(c, "domain is required", nil)
+	}
+	// Ownership is enforced inside MailDNSSetup via the caller scope (a no-op for
+	// the owner / super-admin, a tenant check for a vendor).
+	setup, err := h.dns.MailDNSSetup(c.UserContext(), domain)
+	if err != nil {
+		return response.BadRequest(c, err.Error(), nil)
+	}
+	return response.Success(c, setup)
 }
 
 func NewEmailHandler(s *services.EmailService) *EmailHandler {

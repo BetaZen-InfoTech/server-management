@@ -9706,9 +9706,43 @@ const (
 	// New services.EmailService.DomainMailEnabled. TestResolveGuestMailboxCap +
 	// full internal/... tests + GOOS=linux all-4-binaries build + cpanel tsc green.
 	// Not live until bzpanel deploy.
+	//
+	// v3.1.299 — FEATURE: "Mail DNS Setup" — host mailboxes on the panel while the
+	// domain's DNS / main server lives elsewhere. Answers the operator's question
+	// "mail create amar ekhane habe but DNS onno jaigai — ami take ki DNS setup
+	// korte bolbo?". Mailbox creation was ALREADY DNS-independent (CreateMailbox
+	// registers the domain in Postfix virtual_mailbox_domains + OpenDKIM locally),
+	// but there was no surface telling the operator which records to publish at the
+	// external DNS provider, and Enable-Mail hard-errored without a PowerDNS zone.
+	//   - New read-only DNSService.MailDNSSetup(domain) → models.MailDNSSetup: the
+	//     exact records to publish wherever DNS is authoritative — MX → shared mail
+	//     host, SPF (a:<mailhost>), DKIM (mail._domainkey, read off disk; empty
+	//     until a key exists), DMARC, + an informational mail-host A — PLUS
+	//     mail-client (IMAP 993 / POP3 995 / SMTP 587) settings for Outlook /
+	//     Thunderbird / the Betazen Mail Flutter app. Reports dns_managed_here +
+	//     live-NS delegated + mail_enabled so the UI can say "publish these at your
+	//     provider" vs "already done". Tenant-scoped (AssertOwnsDomain). Helpers:
+	//     zoneExists, readDKIMValue (falls back to a subdomain's parent selector),
+	//     domain2zoneKey.
+	//   - Endpoints: cpanel + WHM GET /email/dns-setup/:domain (perm email.view),
+	//     external API GET /email/:domain/dns-setup (scope email:read). EmailHandler
+	//     gained a DNSService ref (SetDNSService, wired in main.go);
+	//     ProgrammaticHandler.MailDNSSetup.
+	//   - Enable-Mail now works for EXTERNAL-DNS domains: enableMailFor branches on
+	//     zone existence — panel subdomain → SetupSubdomainMail, primary w/ zone →
+	//     EnsurePrimaryMail, else → new EmailService.RegisterLocalMailDomain (Postfix
+	//     + OpenDKIM only, no DNS). Without this the v3.1.298 mail-off guard could
+	//     trap a zoneless external-DNS domain (no way to flip Mail=true).
+	//   - Frontend: whm + cpanel EmailPage get a "Mail DNS Setup" button → modal
+	//     (records table w/ copy buttons + status chips + mail-client settings),
+	//     domain picked via the page's existing selector. New models/mail_dns.go.
+	//   - Docs: openapi.yaml (MailDNSSetup/MailDNSRecord/MailClientSettings schemas
+	//     + path), API-Reference.md, Postman — new endpoint + external-DNS enable.
+	// internal/{services,handlers} tests + GOOS=linux all-4-binaries + whm & cpanel
+	// tsc green. Not live until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 298
+	Patch = 299
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

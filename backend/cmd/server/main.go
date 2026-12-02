@@ -334,6 +334,7 @@ func main() {
 	emailHandler.SetMailHostResolver(func() string {
 		return configService.GetMailHostname(context.Background())
 	})
+	emailHandler.SetDNSService(dnsService) // enables the "Mail DNS setup" records + client-settings endpoint
 	dnsHandler := handlers.NewDNSHandler(dnsService)
 	dnsHandler.SetCloudflare(cloudflareService) // enables per-domain/record proxy-mode overrides
 	sslHandler := handlers.NewSSLHandler(sslService)

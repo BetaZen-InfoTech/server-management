@@ -289,6 +289,45 @@ components:
         expires_at: { type: string, format: date-time, description: "Deadline by which the link must be FIRST opened (24h)" }
         token:      { type: string, description: "Raw plaintext token embedded in the URL" }
 
+    MailDNSRecord:
+      type: object
+      properties:
+        purpose:  { type: string, example: "MX", description: "MX | SPF | DKIM | DMARC | Mail host" }
+        type:     { type: string, example: "TXT", description: "MX | TXT | A" }
+        host:     { type: string, example: "mail._domainkey", description: "Relative label (@, _dmarc, …)" }
+        name:     { type: string, example: "mail._domainkey.acme.com", description: "Full FQDN form" }
+        value:    { type: string, description: "Record data. Empty for a DKIM key not generated yet (enable mail first)." }
+        priority: { type: integer, description: "MX only" }
+        ttl:      { type: integer, example: 3600 }
+        required: { type: boolean, description: "false = informational (e.g. the shared mail host's own A record)" }
+        note:     { type: string }
+
+    MailClientSettings:
+      type: object
+      properties:
+        incoming_host: { type: string, example: "mailmx.betazeninfotech.com" }
+        imap_port:     { type: integer, example: 993 }
+        imap_security: { type: string, example: "SSL/TLS" }
+        pop3_port:     { type: integer, example: 995 }
+        pop3_security: { type: string, example: "SSL/TLS" }
+        outgoing_host: { type: string, example: "mailmx.betazeninfotech.com" }
+        smtp_port:     { type: integer, example: 587 }
+        smtp_security: { type: string, example: "STARTTLS" }
+        username:      { type: string, example: "you@acme.com", description: "Use the full email address" }
+        auth_required: { type: boolean }
+
+    MailDNSSetup:
+      type: object
+      properties:
+        domain:           { type: string }
+        mail_host:        { type: string, description: "Shared mail host every mailbox connects to + the MX target" }
+        dns_managed_here: { type: boolean, description: "A PowerDNS zone for this domain (or its parent) lives on the panel" }
+        delegated:        { type: boolean, description: "The domain's LIVE nameservers actually point at the panel" }
+        mail_enabled:     { type: boolean, description: "The domain's persisted Mail flag" }
+        records:          { type: array, items: { $ref: "#/components/schemas/MailDNSRecord" } }
+        client_settings:  { $ref: "#/components/schemas/MailClientSettings" }
+        summary:          { type: string }
+
     Mailbox:
       type: object
       properties:
@@ -1352,6 +1391,10 @@ paths:
         Provisions the mail server for the domain — MX / SPF / DKIM / DMARC DNS
         records + Postfix/OpenDKIM registration — the post-create step for a
         domain added mail-off (via the API, mail is OFF by default). Idempotent.
+        **Works even when the domain's DNS is managed elsewhere:** if the panel
+        has no DNS zone for the domain, the mail server is still wired locally
+        (Postfix + OpenDKIM) and you publish the records from `GET
+        /email/{domain}/dns-setup` at whatever DNS provider is authoritative.
         After this, create mailboxes with the mailbox endpoints.
       security: [{ bearerApiToken: [] }]
       parameters:
@@ -1366,6 +1409,36 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - properties: { data: { type: object, properties: { domain: { type: string }, mail: { type: boolean } } } }
         "403": { description: Token lacks `email:write` scope or does not own the domain }
+
+  /api/v1/external/email/{domain}/dns-setup:
+    get:
+      tags: [External — Email]
+      summary: Mail DNS records to publish + mail-client settings
+      description: >-
+        Required scope: `email:read`. The token must own the domain. Read-only.
+        Returns the DNS records to publish **wherever this domain's DNS is
+        managed** (the panel's PowerDNS, Cloudflare, the registrar, another host)
+        so that panel-hosted mail works — MX → the shared mail host, plus
+        SPF / DKIM / DMARC that authenticate the domain's own mail — together with
+        the IMAP/SMTP settings to enter in a mail client or app. This is the
+        answer to "my mailboxes are hosted on the panel but the domain's DNS is
+        elsewhere — what DNS do I tell them to set up?". The DKIM record value is
+        empty until mail is enabled (or the first mailbox is created); enable mail,
+        then re-read. `required: false` records are informational (e.g. the shared
+        mail host's own A record, which Betazen already publishes).
+      security: [{ bearerApiToken: [] }]
+      parameters:
+        - { in: path, name: domain, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Mail DNS setup bundle
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: { data: { $ref: "#/components/schemas/MailDNSSetup" } }
+        "403": { description: Token lacks `email:read` scope or does not own the domain }
 
   /api/v1/external/email/bulk-enable-mail:
     post:

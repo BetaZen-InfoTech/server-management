@@ -5,8 +5,24 @@ import toast from "react-hot-toast";
 import {
   Mail, Plus, RefreshCw, Search, Trash2, Edit, Eye, ExternalLink,
   Send, Shield, ArrowRight, Copy, Settings, X, Key, Download, Upload,
-  AlertTriangle, KeyRound,
+  AlertTriangle, KeyRound, Globe,
 } from "lucide-react";
+
+interface MailDnsRecord {
+  purpose: string; type: string; host: string; name: string; value: string;
+  priority?: number; ttl: number; required: boolean; note?: string;
+}
+interface MailClientSettings {
+  incoming_host: string; imap_port: number; imap_security: string;
+  pop3_port: number; pop3_security: string;
+  outgoing_host: string; smtp_port: number; smtp_security: string;
+  username: string; auth_required: boolean;
+}
+interface MailDnsSetup {
+  domain: string; mail_host: string;
+  dns_managed_here: boolean; delegated: boolean; mail_enabled: boolean;
+  records: MailDnsRecord[]; client_settings: MailClientSettings; summary: string;
+}
 
 interface Mailbox {
   id: string;
@@ -108,6 +124,35 @@ export default function EmailPage() {
   const [fwdBulkDeleteOTP, setFwdBulkDeleteOTP] = useState({ token: "", code: "", email: "", count: 0, sources: [] as string[] });
   const [fwdBulkDeleteResult, setFwdBulkDeleteResult] = useState<any>(null);
   const [fwdBulkDeleteBusy, setFwdBulkDeleteBusy] = useState(false);
+
+  // Mail DNS Setup modal
+  const [showDnsSetup, setShowDnsSetup] = useState(false);
+  const [dnsDomain, setDnsDomain] = useState("");
+  const [dnsSetup, setDnsSetup] = useState<MailDnsSetup | null>(null);
+  const [dnsLoading, setDnsLoading] = useState(false);
+
+  const copyText = (v: string) => {
+    navigator.clipboard.writeText(v).then(() => toast.success("Copied"), () => toast.error("Copy failed"));
+  };
+
+  const fetchDnsSetup = async (domain: string) => {
+    setDnsSetup(null);
+    if (!domain) return;
+    setDnsLoading(true);
+    try {
+      const res = await api.get(`/email/dns-setup/${encodeURIComponent(domain)}`);
+      setDnsSetup(res.data.data);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || err?.response?.data?.error || "Failed to load mail DNS setup");
+    } finally { setDnsLoading(false); }
+  };
+
+  const openDnsSetup = () => {
+    const d = dnsDomain || (activeTab === "spam" ? spamDomain : "") || domainsList[0]?.domain || "";
+    setDnsDomain(d);
+    setShowDnsSetup(true);
+    fetchDnsSetup(d);
+  };
 
   useEffect(() => { fetchMailboxes(); fetchDomains(); fetchMailHost(); }, []);
   useEffect(() => { if (activeTab === "forwarders") fetchForwarders(); }, [activeTab]);
@@ -824,6 +869,11 @@ export default function EmailPage() {
           <Button onClick={() => openWebmail()}
             className="flex items-center gap-2 px-3 py-2 bg-panel-surface border border-panel-border rounded-lg text-panel-muted hover:text-panel-text transition-colors text-sm">
             <ExternalLink size={14} /> Webmail
+          </Button>
+          <Button onClick={openDnsSetup}
+            className="flex items-center gap-2 px-3 py-2 bg-panel-surface border border-panel-border rounded-lg text-panel-muted hover:text-panel-text transition-colors text-sm"
+            title="DNS records and mail client settings for a domain">
+            <Globe size={14} /> Mail DNS Setup
           </Button>
           <Button onClick={() => { activeTab === "mailboxes" ? fetchMailboxes() : fetchForwarders(); }}
             className="flex items-center gap-2 px-3 py-2 bg-panel-surface border border-panel-border rounded-lg text-panel-muted hover:text-panel-text transition-colors text-sm">
@@ -1939,6 +1989,119 @@ export default function EmailPage() {
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* ─── Mail DNS Setup Modal ─────────────────────────────────── */}
+      <Modal isOpen={showDnsSetup} onClose={() => setShowDnsSetup(false)} title="Mail DNS Setup" size="xl">
+        <div className="space-y-4">
+          <div>
+            <label className={labelClass}>Domain</label>
+            <select
+              value={dnsDomain}
+              onChange={(e) => { setDnsDomain(e.target.value); fetchDnsSetup(e.target.value); }}
+              className={inputClass}
+            >
+              <option value="">Select a domain...</option>
+              {domainsList.map((d) => <option key={d.domain} value={d.domain}>{d.domain}</option>)}
+            </select>
+          </div>
+
+          {dnsLoading && <p className="text-sm text-panel-muted">Loading...</p>}
+          {!dnsLoading && !dnsSetup && <p className="text-sm text-panel-muted">Pick a domain to see the DNS records and mail client settings.</p>}
+
+          {!dnsLoading && dnsSetup && (
+            <>
+              {dnsSetup.summary && <p className="text-sm text-panel-muted">{dnsSetup.summary}</p>}
+              <div className="flex flex-wrap gap-2">
+                <span className={`px-2 py-0.5 rounded-full text-xs border ${dnsSetup.mail_enabled ? "bg-green-500/10 border-green-500/40 text-green-400" : "bg-amber-500/10 border-amber-500/40 text-amber-300"}`}>
+                  {dnsSetup.mail_enabled ? "Mail enabled" : "Mail off"}
+                </span>
+                <span className="px-2 py-0.5 rounded-full text-xs border bg-blue-500/10 border-blue-500/40 text-blue-300">
+                  {dnsSetup.dns_managed_here && dnsSetup.delegated ? "DNS managed on panel + delegated" : "Publish these at your DNS provider"}
+                </span>
+              </div>
+
+              <div className="overflow-x-auto border border-panel-border rounded-lg">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-panel-muted text-xs border-b border-panel-border">
+                      <th className="px-3 py-2">Purpose</th>
+                      <th className="px-3 py-2">Type</th>
+                      <th className="px-3 py-2">Host</th>
+                      <th className="px-3 py-2">Value</th>
+                      <th className="px-3 py-2">TTL</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {dnsSetup.records.map((r, i) => (
+                      <tr key={i} className={`border-b border-panel-border/50 align-top ${r.required ? "" : "opacity-70"}`}>
+                        <td className="px-3 py-2 text-panel-text whitespace-nowrap">
+                          {r.purpose}
+                          {!r.required && <span className="ml-2 px-1.5 py-0.5 rounded text-[10px] bg-panel-surface border border-panel-border text-panel-muted">optional</span>}
+                        </td>
+                        <td className="px-3 py-2 text-panel-text font-mono">{r.type}</td>
+                        <td className="px-3 py-2 text-panel-text font-mono break-all" title={r.name}>{r.host}</td>
+                        <td className="px-3 py-2 text-panel-text">
+                          {r.value ? (
+                            <div className="flex items-start gap-2">
+                              <span className="font-mono text-xs break-all">{r.type === "MX" && r.priority !== undefined ? `${r.priority}  ` : ""}{r.value}</span>
+                              <button type="button" onClick={() => copyText(r.value)} className="text-panel-muted hover:text-panel-text shrink-0" title="Copy value"><Copy size={13} /></button>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-amber-300">{r.note || "Not generated yet"}</span>
+                          )}
+                          {r.note && r.value && <p className="text-xs text-panel-muted mt-1">{r.note}</p>}
+                        </td>
+                        <td className="px-3 py-2 text-panel-muted">{r.ttl}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div>
+                <h3 className="text-sm font-semibold text-panel-text mb-2">Mail client settings</h3>
+                <p className="text-xs text-panel-muted mb-2">For Outlook, Thunderbird or the Betazen Mail app.</p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                  {([
+                    ["Incoming (IMAP)", [["Host", dnsSetup.client_settings.incoming_host], ["Port", String(dnsSetup.client_settings.imap_port)], ["Security", dnsSetup.client_settings.imap_security]]],
+                    ["Incoming (POP3)", [["Host", dnsSetup.client_settings.incoming_host], ["Port", String(dnsSetup.client_settings.pop3_port)], ["Security", dnsSetup.client_settings.pop3_security]]],
+                    ["Outgoing (SMTP)", [["Host", dnsSetup.client_settings.outgoing_host], ["Port", String(dnsSetup.client_settings.smtp_port)], ["Security", dnsSetup.client_settings.smtp_security]]],
+                  ] as [string, [string, string][]][]).map(([title, rows]) => (
+                    <div key={title} className="border border-panel-border rounded-lg p-3 space-y-1">
+                      <div className="text-panel-text font-medium">{title}</div>
+                      {rows.map(([k, v]) => (
+                        <div key={k} className="flex items-center justify-between gap-2">
+                          <span className="text-panel-muted">{k}</span>
+                          <span className="flex items-center gap-2 text-panel-text font-mono text-xs">
+                            {v}
+                            {k !== "Security" && (
+                              <button type="button" onClick={() => copyText(v)} className="text-panel-muted hover:text-panel-text" title="Copy"><Copy size={13} /></button>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                  <div className="border border-panel-border rounded-lg p-3 space-y-1">
+                    <div className="text-panel-text font-medium">Account</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-panel-muted">Username</span>
+                      <span className="text-panel-text font-mono text-xs">{dnsSetup.client_settings.username}</span>
+                    </div>
+                    <p className="text-xs text-panel-muted">Use the full email address.</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-panel-muted">Authentication required</span>
+                      <span className="text-panel-text text-xs">{dnsSetup.client_settings.auth_required ? "Yes" : "No"}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-xs text-panel-muted">If the domain's DNS is managed elsewhere, add the MX/SPF/DKIM records there (DMARC recommended).</p>
+            </>
+          )}
+        </div>
       </Modal>
     </div>
   );

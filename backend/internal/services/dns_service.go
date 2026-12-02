@@ -1924,6 +1924,152 @@ func (s *DNSService) EnsurePrimaryMail(ctx context.Context, domain, serverIP str
 	return nil
 }
 
+// zoneExists reports whether the panel's PowerDNS holds an authoritative zone
+// for an exact domain name.
+func (s *DNSService) zoneExists(ctx context.Context, domain string) bool {
+	n, _ := s.db.Collection(database.ColDNSZones).CountDocuments(ctx, bson.M{"domain": strings.ToLower(strings.TrimSpace(domain))})
+	return n > 0
+}
+
+// readDKIMValue returns the published DKIM TXT value (`v=DKIM1; k=rsa; p=…`) for
+// a domain by reading the OpenDKIM public key off disk. A subdomain reuses its
+// parent's selector, so we fall back to the parent's key file. Empty when no key
+// has been generated yet (mail not enabled / no mailbox created).
+func (s *DNSService) readDKIMValue(ctx context.Context, domain, parent string) string {
+	read := func(d string) string {
+		r, err := agent.RunCommand(ctx, "cat", fmt.Sprintf("/etc/opendkim/keys/%s/mail.txt", d))
+		if err != nil || r == nil {
+			return ""
+		}
+		return parseDKIMPublicKey(r.Output)
+	}
+	if v := read(domain); v != "" {
+		return v
+	}
+	if parent != "" {
+		return read(parent)
+	}
+	return ""
+}
+
+// MailDNSSetup builds the "publish these DNS records wherever this domain's DNS
+// is managed, and connect your mail app like this" bundle. It is READ-ONLY — it
+// never mutates DNS or OpenDKIM — so it answers the operator's question ("my
+// mailboxes are on the panel but the domain's DNS/website lives elsewhere; what
+// DNS do I tell them to set up?") without side effects. The MX points every
+// domain at the one shared mail host; SPF/DKIM/DMARC authenticate this domain's
+// own mail. When the panel is NOT authoritative for the domain (DNS managed at
+// Cloudflare / the registrar / another host), these are exactly the records to
+// add there — the values are identical to what the panel would publish itself.
+func (s *DNSService) MailDNSSetup(ctx context.Context, domain string) (*models.MailDNSSetup, error) {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if !validator.IsSafeDNSName(domain) {
+		return nil, fmt.Errorf("invalid domain name %q", domain)
+	}
+	// Tenant scope: a vendor can only read their own domains. No-op for the
+	// owner / super-admin / a non-scoped caller.
+	if scope := GetCallerScope(ctx); scope != nil {
+		if err := scope.AssertOwnsDomain(ctx, s.db, domain); err != nil {
+			return nil, fmt.Errorf("domain %q not found", domain)
+		}
+	}
+
+	mailHost := s.MailHost()
+	parent := findParentDomain(ctx, s.db, domain)
+
+	// Mail flag + a sensible example username from the domain row.
+	var dom models.Domain
+	mailEnabled := false
+	if err := s.db.Collection(database.ColDomains).FindOne(ctx, bson.M{"domain": domain}).Decode(&dom); err == nil {
+		mailEnabled = dom.Mail
+	}
+
+	dkimValue := s.readDKIMValue(ctx, domain, parent)
+	mxPri := 10
+	ttl := 3600
+
+	records := []models.MailDNSRecord{
+		{
+			Purpose: "MX", Type: "MX", Host: "@", Name: domain,
+			Value: mailHost, Priority: &mxPri, TTL: ttl, Required: true,
+			Note: "Delivers inbound mail for this domain to the panel's shared mail host. If you already have other MX records, REMOVE them (or this host must be the lowest-priority one) so mail isn't delivered elsewhere.",
+		},
+		{
+			Purpose: "SPF", Type: "TXT", Host: "@", Name: domain,
+			Value: s.canonicalSPF(), TTL: ttl, Required: true,
+			Note: "Authorises the shared mail host to send for this domain. Publish only ONE SPF (v=spf1) record — if one already exists, merge `a:" + mailHost + "` into it instead of adding a second.",
+		},
+		{
+			Purpose: "DKIM", Type: "TXT", Host: "mail._domainkey", Name: "mail._domainkey." + domain,
+			Value: dkimValue, TTL: ttl, Required: true,
+		},
+		{
+			Purpose: "DMARC", Type: "TXT", Host: "_dmarc", Name: "_dmarc." + domain,
+			Value: fmt.Sprintf("v=DMARC1; p=none; rua=mailto:admin@%s", domain), TTL: ttl, Required: false,
+			Note: "Recommended. Starts in report-only mode (p=none); tighten to quarantine/reject once you've confirmed SPF + DKIM pass.",
+		},
+	}
+	if dkimValue == "" {
+		records[2].Note = "The DKIM key is generated the moment you enable mail on this domain (or create the first mailbox). Enable mail, then reopen this page to copy the full value."
+	} else {
+		records[2].Note = "Signs outbound mail so Gmail/Outlook accept it. Paste the whole value including v=DKIM1; some DNS editors split long TXT values into quoted chunks automatically."
+	}
+
+	// Informational: the shared mail host's own A record. The operator does NOT
+	// publish this unless they also host the mail host's zone — Betazen already
+	// publishes it. Shown so the whole picture is clear.
+	if ip := s.panelServerIP(); ip != "" {
+		records = append(records, models.MailDNSRecord{
+			Purpose: "Mail host", Type: "A", Host: mailHost, Name: mailHost,
+			Value: ip, TTL: ttl, Required: false,
+			Note: "Informational only — the shared mail host already resolves (Betazen publishes this). You do NOT add it at your domain's DNS.",
+		})
+	}
+
+	// Best-effort live delegation check: are the domain's real nameservers the
+	// panel's? If not, the operator must publish the above at wherever they ARE.
+	delegated := false
+	if st, err := s.CheckPowerDNSNameservers(ctx, domain); err == nil && st != nil {
+		delegated = st.Delegated
+	}
+
+	dnsHere := s.zoneExists(ctx, domain2zoneKey(domain, parent))
+
+	summary := "Add the MX, SPF and DKIM records at whatever service manages DNS for " + domain +
+		" (DMARC is recommended). Mailboxes are hosted on the panel regardless of where DNS lives; these records make inbound delivery and outbound authentication work."
+	if dnsHere && delegated {
+		summary = "This domain's DNS is managed on the panel and delegated here, so these records are already published for you — nothing to do. Shown for reference."
+	} else if dnsHere && !delegated {
+		summary = "The panel has a DNS zone for " + domain + " but the domain's live nameservers point ELSEWHERE, so the panel's copy isn't used. Publish these records at your current DNS provider."
+	}
+
+	return &models.MailDNSSetup{
+		Domain:         domain,
+		MailHost:       mailHost,
+		DNSManagedHere: dnsHere,
+		Delegated:      delegated,
+		MailEnabled:    mailEnabled,
+		Records:        records,
+		ClientSettings: models.MailClientSettings{
+			IncomingHost: mailHost, IMAPPort: 993, IMAPSecurity: "SSL/TLS",
+			POP3Port: 995, POP3Security: "SSL/TLS",
+			OutgoingHost: mailHost, SMTPPort: 587, SMTPSecurity: "STARTTLS",
+			Username: "you@" + domain, AuthRequired: true,
+		},
+		Summary: summary,
+	}, nil
+}
+
+// domain2zoneKey returns the zone name whose existence tells us the panel is
+// authoritative for a mail name: the domain itself for a primary, or the parent
+// zone for a panel-managed subdomain (subdomains have no zone of their own).
+func domain2zoneKey(domain, parent string) string {
+	if parent != "" {
+		return parent
+	}
+	return domain
+}
+
 // bulkTTLAllowedTypes is the whitelist the bulk-TTL sweep accepts. SOA
 // is intentionally absent — its TTL governs negative-caching behaviour
 // (RFC 2308 §5) and is the zone's own "minimum" field; mass-rewriting

@@ -120,6 +120,9 @@ func RegisterProgrammaticAPI(app *fiber.App, cfg *config.Config, db *mongo.Datab
 	email.Delete("/forwarders/:id", middleware.RequireTokenScope("email:write"), h.Programmatic.DeleteForwarder)
 	// Enable mail on a domain (the post-create action for a web-only subdomain).
 	email.Post("/enable-mail", middleware.RequireTokenScope("email:write"), h.Programmatic.EnableMail)
+	// Mail DNS setup — the MX/SPF/DKIM/DMARC records to publish wherever this
+	// domain's DNS is managed, plus IMAP/SMTP client settings. Read-only.
+	email.Get("/dns-setup", middleware.RequireTokenScope("email:read"), h.Programmatic.MailDNSSetup)
 
 	// Bulk enable mail across many of the caller's domains in one call (body:
 	// {"domains":[...]}). Registered at the root — not under /email/:domain —

@@ -22,6 +22,7 @@ import {
   Download,
   KeyRound,
   AlertTriangle,
+  Globe,
 } from "lucide-react";
 
 interface Mailbox {
@@ -55,6 +56,40 @@ interface DkimInfo {
   dns_record: string;
   record_type: string;
   record_name: string;
+}
+
+interface MailDnsRecord {
+  purpose: string;
+  type: string;
+  host: string;
+  name: string;
+  value: string;
+  priority?: number;
+  ttl: number;
+  required: boolean;
+  note?: string;
+}
+interface MailClientSettings {
+  incoming_host: string;
+  imap_port: number;
+  imap_security: string;
+  pop3_port: number;
+  pop3_security: string;
+  outgoing_host: string;
+  smtp_port: number;
+  smtp_security: string;
+  username: string;
+  auth_required: boolean;
+}
+interface MailDnsSetup {
+  domain: string;
+  mail_host: string;
+  dns_managed_here: boolean;
+  delegated: boolean;
+  mail_enabled: boolean;
+  records: MailDnsRecord[];
+  client_settings: MailClientSettings;
+  summary: string;
 }
 
 const inputClass =
@@ -141,6 +176,12 @@ export default function EmailPage() {
     blacklist: "",
     clamav_enabled: false,
   });
+
+  // Mail DNS Setup
+  const [showMailDns, setShowMailDns] = useState(false);
+  const [mailDnsDomain, setMailDnsDomain] = useState("");
+  const [mailDnsLoading, setMailDnsLoading] = useState(false);
+  const [mailDns, setMailDns] = useState<MailDnsSetup | null>(null);
 
   // DKIM
   const [showDkim, setShowDkim] = useState(false);
@@ -383,6 +424,26 @@ export default function EmailPage() {
     } finally {
       setSavingSpam(false);
     }
+  };
+
+  const loadMailDns = async (domain: string) => {
+    setMailDnsDomain(domain);
+    setMailDns(null);
+    if (!domain) return;
+    setMailDnsLoading(true);
+    try {
+      const res = await api.get(`/email/dns-setup/${domain}`);
+      setMailDns(res.data.data as MailDnsSetup);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message || "Failed to load mail DNS setup");
+    } finally {
+      setMailDnsLoading(false);
+    }
+  };
+
+  const openMailDns = () => {
+    setShowMailDns(true);
+    loadMailDns(domainList[0]?.domain || "");
   };
 
   const openDkim = () => {
@@ -1177,6 +1238,9 @@ export default function EmailPage() {
               </Button>
             </span>
           )}
+          <Button size="sm" variant="secondary" onClick={openMailDns} disabled={!hasDomains}>
+            <Globe size={14} className="mr-1" /> Mail DNS Setup
+          </Button>
         </div>
       </div>
 
@@ -1693,6 +1757,136 @@ export default function EmailPage() {
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Mail DNS Setup Modal */}
+      <Modal isOpen={showMailDns} onClose={() => setShowMailDns(false)} title="Mail DNS Setup" size="xl">
+        <div className="space-y-4">
+          <div>
+            <label className={labelClass}>Domain</label>
+            <SearchableSelect
+              value={mailDnsDomain}
+              onChange={(v) => loadMailDns(v)}
+              options={domainList.map((d) => ({ value: d.domain, label: d.domain }))}
+              placeholder="Select domain…"
+              emptyMessage="No domains match the filter"
+            />
+          </div>
+          {mailDnsLoading && <p className="text-sm text-panel-muted">Loading…</p>}
+          {!mailDnsLoading && !mailDns && (
+            <p className="text-sm text-panel-muted">Select a domain to see the DNS records and mail client settings.</p>
+          )}
+          {!mailDnsLoading && mailDns && (
+            <>
+              <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg text-sm text-panel-muted">
+                {mailDns.summary}
+              </div>
+              <div className="flex flex-wrap gap-2 text-xs">
+                <span className={`px-2 py-1 rounded-full border ${mailDns.mail_enabled ? "bg-green-500/10 border-green-500/30 text-green-400" : "bg-amber-500/10 border-amber-500/30 text-amber-400"}`}>
+                  {mailDns.mail_enabled ? "Mail enabled" : "Mail off"}
+                </span>
+                <span className="px-2 py-1 rounded-full border bg-panel-bg border-panel-border text-panel-muted">
+                  {mailDns.dns_managed_here && mailDns.delegated
+                    ? "DNS managed on panel + delegated"
+                    : "Publish these at your DNS provider"}
+                </span>
+              </div>
+
+              <div className="overflow-x-auto border border-panel-border rounded-lg">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-panel-muted border-b border-panel-border">
+                      <th className="px-3 py-2">Purpose</th>
+                      <th className="px-3 py-2">Type</th>
+                      <th className="px-3 py-2">Host</th>
+                      <th className="px-3 py-2">Value</th>
+                      <th className="px-3 py-2">TTL</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {mailDns.records.map((r, i) => (
+                      <tr key={i} className={`border-b border-panel-border/50 align-top ${r.required ? "" : "opacity-70"}`}>
+                        <td className="px-3 py-2 text-panel-text whitespace-nowrap">
+                          {r.purpose}
+                          {!r.required && (
+                            <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-panel-bg border border-panel-border text-panel-muted">optional</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-panel-text">{r.type}</td>
+                        <td className="px-3 py-2 font-mono text-panel-text break-all" title={r.name}>{r.host}</td>
+                        <td className="px-3 py-2 max-w-md">
+                          {r.value ? (
+                            <div className="flex items-start gap-2">
+                              <code className="font-mono text-xs text-panel-text break-all flex-1">
+                                {r.priority !== undefined && r.priority !== null ? `${r.priority}  ` : ""}
+                                {r.value}
+                              </code>
+                              <button
+                                type="button"
+                                className="text-panel-muted hover:text-panel-text shrink-0"
+                                title="Copy value"
+                                onClick={() => copy(r.value, "Copied")}
+                              >
+                                <Copy size={14} />
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-amber-400">{r.note || "Value not available yet."}</span>
+                          )}
+                          {r.value && r.note && <p className="text-xs text-panel-muted mt-1">{r.note}</p>}
+                        </td>
+                        <td className="px-3 py-2 text-panel-muted">{r.ttl}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div>
+                <h3 className="text-sm font-semibold text-panel-text mb-2">Mail client settings</h3>
+                <p className="text-xs text-panel-muted mb-2">For Outlook, Thunderbird or the Betazen Mail app.</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                  {([
+                    ["Incoming (IMAP) host", mailDns.client_settings.incoming_host, true],
+                    ["IMAP port", `${mailDns.client_settings.imap_port}`, true],
+                    ["IMAP security", mailDns.client_settings.imap_security, false],
+                    ["POP3 port", `${mailDns.client_settings.pop3_port}`, true],
+                    ["POP3 security", mailDns.client_settings.pop3_security, false],
+                    ["Outgoing (SMTP) host", mailDns.client_settings.outgoing_host, true],
+                    ["SMTP port", `${mailDns.client_settings.smtp_port}`, true],
+                    ["SMTP security", mailDns.client_settings.smtp_security, false],
+                    ["Username", mailDns.client_settings.username, false],
+                    ["Authentication required", mailDns.client_settings.auth_required ? "Yes" : "No", false],
+                  ] as [string, string, boolean][]).map(([label, val, copyable]) => (
+                    <div key={label} className="p-2 bg-panel-bg border border-panel-border rounded-lg">
+                      <div className="text-xs text-panel-muted">{label}</div>
+                      <div className="flex items-center gap-2 font-mono text-panel-text break-all">
+                        <span className="flex-1">{val}</span>
+                        {copyable && (
+                          <button type="button" className="text-panel-muted hover:text-panel-text" title="Copy" onClick={() => copy(val, "Copied")}>
+                            <Copy size={14} />
+                          </button>
+                        )}
+                      </div>
+                      {label === "Username" && (
+                        <div className="text-[11px] text-panel-muted font-sans">Use the full email address.</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <p className="text-xs text-panel-muted">
+                Tip: If the domain's DNS is managed elsewhere, add the MX/SPF/DKIM records there (DMARC recommended).
+              </p>
+            </>
+          )}
+          <div className="flex justify-end pt-2">
+            <Button variant="secondary" type="button" onClick={() => setShowMailDns(false)}>
+              Close
+            </Button>
+          </div>
+        </div>
       </Modal>
 
       {/* DKIM Modal */}
