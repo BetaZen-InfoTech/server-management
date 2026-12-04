@@ -25,7 +25,7 @@ interface CfNsStatus {
   cf_nameservers?: string[];
   current_nameservers?: string[];
   delegated?: boolean;
-  state: "not_connected" | "nameserver_update_required" | "pending_activation" | "active" | "paused" | "error" | string;
+  state: "not_connected" | "nameserver_update_required" | "nameserver_mismatch" | "pending_activation" | "active" | "paused" | "error" | string;
   message?: string;
   // Per-domain provider toggle: true = managed via Cloudflare (default), false =
   // switched to the panel's own PowerDNS for this domain only.
@@ -2599,12 +2599,21 @@ export default function DomainsPage() {
                           >
                             <ShieldCheck size={14} /> {verifyingDomain ? "Verifying…" : "Verify Domain"}
                           </button>
+                        ) : cfNs.state === "nameserver_mismatch" ? (
+                          <span className="text-red-400 inline-flex items-center gap-1 text-xs">
+                            <AlertTriangle size={13} /> Nameserver mismatch
+                          </span>
                         ) : (
                           <span className="text-amber-400 text-xs text-right">
                             Point the registrar's nameservers to the Cloudflare ones above, then Verify.
                           </span>
                         )}
                       </div>
+                      {cfNs.state === "nameserver_mismatch" && cfNs.message && (
+                        <div className="mt-1 rounded border border-red-500/40 bg-red-500/10 px-2 py-1.5 text-xs text-red-300 leading-relaxed">
+                          {cfNs.message}
+                        </div>
+                      )}
                     </div>
                   ) : null}
                 </div>

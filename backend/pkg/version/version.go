@@ -9740,9 +9740,39 @@ const (
 	//     + path), API-Reference.md, Postman — new endpoint + external-DNS enable.
 	// internal/{services,handlers} tests + GOOS=linux all-4-binaries + whm & cpanel
 	// tsc green. Not live until bzpanel deploy.
+	//
+	// v3.1.300 — FIX: Cloudflare nameserver MISMATCH detection + self-healing stamp.
+	// Real-world failure (konsultkaro.com went fully dark): the panel's Cloudflare
+	// token saw a zone whose assigned nameservers were one pair (hayes/priscilla),
+	// but the domain was actually delegated/active on a DIFFERENT Cloudflare account
+	// with a different pair (alfred/meera). The old CheckNameservers reported this as
+	// a generic "not yet delegated to Cloudflare", and the WHM domain drawer told the
+	// operator to "point the registrar's nameservers to the Cloudflare ones above" —
+	// i.e. copy the WRONG pair — which takes the domain down. The operator had to
+	// discover the real pair in Cloudflare's own dashboard and fix the registrar by
+	// hand.
+	//   - New pure, unit-tested deriveNameserverState(zoneStatus, cfNS, current,
+	//     lookupFailed) adds state "nameserver_mismatch": when the registrar's LIVE
+	//     nameservers are all Cloudflare but are NOT this zone's assigned pair, it
+	//     returns an explicit warning naming BOTH pairs and telling the operator NOT
+	//     to copy the panel's pair (the live zone is in another CF account / was
+	//     re-created). Helpers nsLooksCloudflare, allCloudflare.
+	//   - CheckNameservers now self-heals the stored dns_zones stamp on every live
+	//     read (new refreshZoneStamp: cf_zone_id/cf_status/cf_nameservers) so a
+	//     re-created zone's NEW pair + id propagate everywhere without a manual
+	//     verify, and no non-live consumer ever shows a stale pair. The assigned pair
+	//     changes whenever a CF zone is deleted + re-created — the stale-state trap.
+	//   - Frontend (whm DomainsPage): the CF status block renders the mismatch state
+	//     as a red "Nameserver mismatch" + full-width warning banner instead of the
+	//     misleading "copy the pair above" line. CloudflarePage already surfaces
+	//     state+message in a toast, so it inherits the fix. Cloudflare is owner-only
+	//     (server.manage), so cpanel is unaffected.
+	// TestDeriveNameserverState (8 cases, incl. the mismatch + both pairs in the
+	// message) + full internal/services tests + GOOS=linux all-4-binaries + whm tsc
+	// green. Not live until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 299
+	Patch = 300
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

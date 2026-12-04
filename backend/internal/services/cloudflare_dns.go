@@ -657,26 +657,88 @@ func (s *CloudflareService) CheckNameservers(ctx context.Context, domain string)
 	sort.Strings(current)
 	res.CurrentNameservers = current
 
-	// Delegation = every Cloudflare-assigned NS is present in the live NS set.
-	res.Delegated = len(res.CFNameservers) > 0 && subsetOf(res.CFNameservers, current)
+	res.State, res.Message, res.Delegated = deriveNameserverState(zone.Status, res.CFNameservers, current, lookErr != nil)
 
-	switch {
-	case strings.EqualFold(zone.Status, "paused"):
-		res.State = "paused"
-		res.Message = "the Cloudflare zone is paused"
-	case strings.EqualFold(zone.Status, "active"):
-		res.State = "active"
-	case res.Delegated:
-		res.State = "pending_activation"
-		res.Message = "nameservers point to Cloudflare; waiting for Cloudflare to activate the zone"
-	case lookErr != nil:
-		res.State = "nameserver_update_required"
-		res.Message = "could not resolve current nameservers — update the registrar to the Cloudflare nameservers"
-	default:
-		res.State = "nameserver_update_required"
-		res.Message = "the domain is not yet delegated to Cloudflare's nameservers"
-	}
+	// Self-heal the stored zone stamp from this live read so no non-live consumer
+	// (another handler, the Domains list, bzpanel) ever shows a stale zone id or
+	// nameserver pair. The assigned pair CHANGES if the Cloudflare zone is deleted
+	// and re-created — exactly what silently stranded a domain on the wrong
+	// nameservers until it was fixed by hand.
+	s.refreshZoneStamp(ctx, domain, zone)
 	return res, nil
+}
+
+// nsLooksCloudflare reports whether a nameserver hostname is a Cloudflare one
+// (e.g. "alfred.ns.cloudflare.com"). Used to tell "registrar points somewhere
+// else entirely" apart from "registrar points at a DIFFERENT Cloudflare pair".
+func nsLooksCloudflare(ns string) bool {
+	return strings.Contains(strings.ToLower(ns), "cloudflare.com")
+}
+
+// allCloudflare reports whether every entry is a Cloudflare nameserver (and the
+// list is non-empty).
+func allCloudflare(list []string) bool {
+	if len(list) == 0 {
+		return false
+	}
+	for _, ns := range list {
+		if !nsLooksCloudflare(ns) {
+			return false
+		}
+	}
+	return true
+}
+
+// deriveNameserverState turns the raw inputs — the Cloudflare zone status, the
+// zone's assigned nameservers (what the panel's Cloudflare account hands out),
+// the registrar's live nameservers, and whether the live NS lookup failed — into
+// a UI state + message. Pure (no I/O) so it is unit-tested.
+//
+// The important case this adds is "nameserver_mismatch": the registrar IS on
+// Cloudflare nameservers, but a DIFFERENT pair than this zone's assigned ones.
+// That almost always means the live zone lives in another Cloudflare account (or
+// was deleted + re-created with a fresh pair), so the panel's zone will never
+// activate and copying the panel's pair to the registrar BREAKS the domain — the
+// exact trap that took konsultkaro.com down. The old code reported this as a
+// generic "not yet delegated", steering the operator to set the wrong pair.
+func deriveNameserverState(zoneStatus string, cfNS, current []string, lookupFailed bool) (state, message string, delegated bool) {
+	delegated = len(cfNS) > 0 && subsetOf(cfNS, current)
+	switch {
+	case strings.EqualFold(zoneStatus, "paused"):
+		return "paused", "the Cloudflare zone is paused", delegated
+	case strings.EqualFold(zoneStatus, "active"):
+		return "active", "", delegated
+	case delegated:
+		return "pending_activation", "nameservers point to Cloudflare; waiting for Cloudflare to activate the zone", delegated
+	case allCloudflare(current):
+		return "nameserver_mismatch",
+			"Your registrar points to Cloudflare nameservers (" + strings.Join(current, ", ") +
+				") that do NOT match this zone's assigned nameservers (" + strings.Join(cfNS, ", ") +
+				"). The live Cloudflare zone is in a different Cloudflare account, or was re-created with a new pair. Do NOT copy the pair above — set the nameservers your live Cloudflare zone shows, or reconnect the domain so the panel manages the active zone.",
+			delegated
+	case lookupFailed:
+		return "nameserver_update_required", "could not resolve current nameservers — update the registrar to the Cloudflare nameservers", delegated
+	default:
+		return "nameserver_update_required", "the domain is not yet delegated to Cloudflare's nameservers", delegated
+	}
+}
+
+// refreshZoneStamp writes the freshly-read Cloudflare zone id / status /
+// nameservers back onto the local dns_zones row (update, never upsert — only a
+// connected domain reaches here). Keeps the stored pair + id self-healing so a
+// re-created zone's new nameservers propagate everywhere without a manual verify.
+func (s *CloudflareService) refreshZoneStamp(ctx context.Context, domain string, zone *cloudflare.Zone) {
+	if zone == nil {
+		return
+	}
+	_, _ = s.db.Collection(database.ColDNSZones).UpdateOne(ctx,
+		bson.M{"domain": domain},
+		bson.M{"$set": bson.M{
+			"cf_zone_id":     zone.ID,
+			"cf_status":      zone.Status,
+			"cf_nameservers": lowerTrimAll(zone.NameServers),
+			"updated_at":     time.Now(),
+		}})
 }
 
 // VerifyDomain is the on-demand "Verify domain" action: it asks Cloudflare to
