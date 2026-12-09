@@ -22,7 +22,11 @@ func (h *MonitoringHandler) Services(c *fiber.Ctx) error {
 	return response.Success(c, svcs)
 }
 func (h *MonitoringHandler) History(c *fiber.Ctx) error {
-	metric := c.Query("metric", "cpu"); period := c.Query("period", "24h"); interval := c.Query("interval", "5m")
+	// interval defaults to EMPTY so HistoricalMetrics uses the period bucket
+	// ladder (1800s@7d, 7200s@30d). A hardcoded "5m" forced a 300s bucket on
+	// every call (the UI never sends interval) → >1000 buckets on 7d/30d, and
+	// the ascending sort + $limit 1000 then dropped the NEWEST points.
+	metric := c.Query("metric", "cpu"); period := c.Query("period", "24h"); interval := c.Query("interval", "")
 	data, err := h.service.HistoricalMetrics(c.UserContext(), metric, period, interval)
 	if err != nil { return response.InternalError(c, err.Error()) }
 	return response.Success(c, data)

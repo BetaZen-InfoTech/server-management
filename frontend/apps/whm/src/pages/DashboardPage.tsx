@@ -4,6 +4,8 @@ import { Card, Button, StatusBadge } from "@serverpanel/ui";
 import api from "@/lib/api";
 import { useAuthStore } from "@/store/auth";
 import toast from "react-hot-toast";
+import { CpuRamHistoryCard } from "@/components/HistoryMiniCharts";
+import TopProcessesCard from "@/components/TopProcessesCard";
 import {
   Globe, AppWindow, Database, ShieldCheck, Activity,
   ArrowUpRight, Server, HardDrive, Cpu, MemoryStick,
@@ -96,6 +98,7 @@ export default function DashboardPage() {
   const navigate = useNavigate();
   const { user } = useAuthStore();
   const [loading, setLoading] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [stats, setStats] = useState<DashboardStats>({
     totalDomains: 0,
     activeApps: 0,
@@ -163,6 +166,7 @@ export default function DashboardPage() {
 
   const fetchDashboardData = async () => {
     setLoading(true);
+    setRefreshKey((k) => k + 1);
     try {
       const [statsRes, activityRes, serverRes, expiringRes, bucketsRes] = await Promise.allSettled([
         api.get("/dashboard/stats"),
@@ -284,6 +288,12 @@ export default function DashboardPage() {
             </div>
           </Card>
         ))}
+      </div>
+
+      {/* CPU/RAM history + top processes */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <CpuRamHistoryCard refreshKey={refreshKey} />
+        <TopProcessesCard refreshKey={refreshKey} />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

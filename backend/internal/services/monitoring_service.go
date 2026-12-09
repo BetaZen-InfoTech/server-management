@@ -78,9 +78,8 @@ func (s *MonitoringService) SystemInfo(ctx context.Context) (map[string]interfac
 func (s *MonitoringService) LiveMetrics(ctx context.Context) (map[string]interface{}, error) {
 	metrics := make(map[string]interface{})
 
-	if result, err := agent.RunCommand(ctx, "bash", "-c", "top -bn1 | grep 'Cpu(s)' | awk '{print $2}'"); err == nil {
-		metrics["cpu_percent"], _ = strconv.ParseFloat(strings.TrimSpace(result.Output), 64)
-	}
+	// Same /proc/stat sampler the dashboard uses (all busy fields, not just `us`).
+	metrics["cpu_percent"] = getCPUPercent()
 	if result, err := agent.RunCommand(ctx, "free", "-b"); err == nil {
 		for _, line := range strings.Split(result.Output, "\n") {
 			if strings.HasPrefix(line, "Mem:") {
@@ -171,6 +170,12 @@ func (s *MonitoringService) ServiceStatus(ctx context.Context) ([]map[string]int
 
 // HistoricalMetrics returns time-series data for a specific metric over a given period.
 func (s *MonitoringService) HistoricalMetrics(ctx context.Context, metric, period, interval string) ([]map[string]interface{}, error) {
+	// Guard against an empty metric: without it the aggregation would $avg
+	// across cpu+memory+disk+load into a meaningless number. The handler
+	// defaults to "cpu"; this protects any future caller.
+	if metric == "" {
+		metric = "cpu"
+	}
 	col := s.db.Collection(database.ColMetrics)
 	since := time.Now()
 	switch period {
@@ -187,12 +192,30 @@ func (s *MonitoringService) HistoricalMetrics(ctx context.Context, metric, perio
 	default:
 		since = since.Add(-24 * time.Hour)
 	}
-	filter := bson.M{"timestamp": bson.M{"$gte": since}}
+	match := bson.M{"timestamp": bson.M{"$gte": since}}
 	if metric != "" {
-		filter["metric"] = metric
+		match["metric"] = metric
 	}
-	opts := options.Find().SetSort(bson.D{{Key: "timestamp", Value: 1}}).SetLimit(500)
-	cursor, err := col.Find(ctx, filter, opts)
+	bucketMs := metricsBucketSeconds(period, interval) * 1000
+	tsLong := bson.M{"$toLong": "$timestamp"}
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: match}},
+		{{Key: "$group", Value: bson.M{
+			"_id": bson.M{"$toDate": bson.M{"$subtract": bson.A{
+				tsLong, bson.M{"$mod": bson.A{tsLong, bucketMs}},
+			}}},
+			"value": bson.M{"$avg": "$value"},
+		}}},
+		{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
+		{{Key: "$project", Value: bson.M{
+			"_id":       0,
+			"timestamp": "$_id",
+			"value":     bson.M{"$round": bson.A{"$value", 2}},
+			"metric":    bson.M{"$literal": metric},
+		}}},
+		{{Key: "$limit", Value: 1000}},
+	}
+	cursor, err := col.Aggregate(ctx, pipeline)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +228,69 @@ func (s *MonitoringService) HistoricalMetrics(ctx context.Context, metric, perio
 		results = []map[string]interface{}{}
 	}
 	return results, nil
+}
+
+// metricsBucketSeconds picks a bucket width (seconds) so a period yields a
+// bounded, chart-friendly number of points. An explicit interval ("30s","5m",
+// "30m","2h") overrides the period default when it parses and is > 0 (floored
+// to 60s). A final clamp guarantees the window never produces more than ~900
+// buckets, so the aggregation's $limit (1000) can never silently drop the
+// NEWEST points on a long range (the ascending sort keeps oldest-first).
+func metricsBucketSeconds(period, interval string) int64 {
+	span := periodSpanSeconds(period)
+	bucket := periodDefaultBucketSeconds(period)
+	if iv := strings.TrimSpace(interval); len(iv) >= 2 {
+		unit := map[byte]int64{'s': 1, 'm': 60, 'h': 3600}[iv[len(iv)-1]]
+		if n, err := strconv.ParseInt(iv[:len(iv)-1], 10, 64); err == nil && unit > 0 && n > 0 {
+			if secs := n * unit; secs >= 60 {
+				bucket = secs
+			} else {
+				bucket = 60
+			}
+		}
+	}
+	if span > 0 && bucket > 0 && span/bucket > 900 {
+		bucket = span/900 + 1
+	}
+	if bucket < 60 {
+		bucket = 60
+	}
+	return bucket
+}
+
+// periodSpanSeconds is the window length (seconds) a period selector covers.
+func periodSpanSeconds(period string) int64 {
+	switch period {
+	case "1h":
+		return 3600
+	case "6h":
+		return 6 * 3600
+	case "24h":
+		return 24 * 3600
+	case "7d":
+		return 7 * 24 * 3600
+	case "30d":
+		return 30 * 24 * 3600
+	}
+	return 24 * 3600
+}
+
+// periodDefaultBucketSeconds is the preferred bucket width per period (before
+// any explicit-interval override or the >900-bucket safety clamp).
+func periodDefaultBucketSeconds(period string) int64 {
+	switch period {
+	case "1h":
+		return 60
+	case "6h":
+		return 120
+	case "24h":
+		return 300
+	case "7d":
+		return 1800
+	case "30d":
+		return 7200
+	}
+	return 300
 }
 
 // StartMetricsCollector starts a background goroutine that periodically collects
@@ -232,13 +318,13 @@ func (s *MonitoringService) collectAndStoreMetrics(ctx context.Context) {
 	col := s.db.Collection(database.ColMetrics)
 	now := time.Now()
 
-	// CPU
-	if result, err := agent.RunCommand(ctx, "bash", "-c", "top -bn1 | grep 'Cpu(s)' | awk '{print $2}'"); err == nil {
-		cpuPercent, _ := strconv.ParseFloat(strings.TrimSpace(result.Output), 64)
-		col.InsertOne(ctx, bson.M{
-			"metric": "cpu", "value": cpuPercent, "timestamp": now,
-		})
-	}
+	// CPU (accurate /proc/stat sampler shared with the dashboard)
+	cpuPercent := getCPUPercent()
+	col.InsertOne(ctx, bson.M{"metric": "cpu", "value": cpuPercent, "timestamp": now})
+
+	// 1-minute load average (stores 0 on read failure — acceptable for a metric)
+	l1, _, _ := readLoadAvg()
+	col.InsertOne(ctx, bson.M{"metric": "load", "value": l1, "timestamp": now})
 
 	// Memory
 	if result, err := agent.RunCommand(ctx, "free", "-b"); err == nil {
@@ -275,8 +361,8 @@ func (s *MonitoringService) collectAndStoreMetrics(ctx context.Context) {
 		}
 	}
 
-	// Clean up old metrics (keep 7 days)
-	cutoff := now.Add(-7 * 24 * time.Hour)
+	// Clean up old metrics (keep 31 days so the 30d view has data)
+	cutoff := now.Add(-31 * 24 * time.Hour)
 	col.DeleteMany(ctx, bson.M{"timestamp": bson.M{"$lt": cutoff}})
 }
 

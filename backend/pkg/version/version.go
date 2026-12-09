@@ -9770,9 +9770,43 @@ const (
 	// TestDeriveNameserverState (8 cases, incl. the mismatch + both pairs in the
 	// message) + full internal/services tests + GOOS=linux all-4-binaries + whm tsc
 	// green. Not live until bzpanel deploy.
+	//
+	// 3.1.301 (2026-12-09) — Trustworthy CPU/RAM history + top-processes on the
+	// dashboard. "server er CPU history dekhte pabo + kon process CPU khachhe" —
+	// the history infra existed but was buggy, and neither it nor the process
+	// view was where the operator looks (the dashboard). Fixes + surfacing:
+	//   - CPU was MISMEASURED: MonitoringService (LiveMetrics + the 60s
+	//     collectAndStoreMetrics) used `top -bn1 | grep Cpu(s) | awk '{print $2}'`
+	//     = the `us` (user) field ONLY, undercounting real CPU (ignored
+	//     sy/ni/wa/...). Both now reuse getCPUPercent() (dashboard_service.go:
+	//     /proc/stat busy% = 100-idle, 250ms sample) so the Monitoring page,
+	//     live metrics, and the dashboard all agree.
+	//   - History read was TRUNCATED: HistoricalMetrics did Find().Sort(asc).
+	//     Limit(500) and ignored interval, so a 24h view returned only the oldest
+	//     ~500 samples (~8h); 7d/30d far worse. Rewritten to a time-bucket
+	//     aggregation ($group floor-to-bucket + $avg) that spans the WHOLE period
+	//     with bounded points. New metricsBucketSeconds(period, interval) ladder
+	//     (1h→60s … 30d→7200s) with a ≥900-bucket safety clamp so the $limit can
+	//     never drop the newest points. The handler's interval default was "5m"
+	//     (and the UI never sends interval) → every call forced a 300s bucket →
+	//     7d/30d exceeded $limit 1000 and, under the ascending sort, SILENTLY
+	//     dropped the newest ~3.5 days; default is now "" so the period ladder
+	//     applies (Opus HIGH fix). metric=="" guarded (no cross-metric $avg).
+	//   - 1-minute load average is now stored as a history metric; retention
+	//     raised 7d→31d so the 7d/30d views actually have data.
+	//   - WHM Dashboard gains a CPU & RAM history mini-chart + a "Top processes
+	//     by CPU" card (reuses GET /monitor/history and /processes?sort=cpu).
+	//     Monitoring page gains a Load(1m) chart + top-processes panel; its
+	//     formatTime now includes the date on 7d/30d so multi-day points don't
+	//     collapse onto one clock-time key (Opus MED fix). Shared components
+	//     HistoryMiniCharts + TopProcessesCard (no duplication).
+	//   TestMetricsBucketSeconds (incl. the clamp + real long-range cases).
+	//   Built via multi-agent (2× Sonnet build + Haiku verify + Opus design
+	//   review — NO-GO on the 7d truncation, fixed here + re-verified green).
+	//   Not live until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 300
+	Patch = 301
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

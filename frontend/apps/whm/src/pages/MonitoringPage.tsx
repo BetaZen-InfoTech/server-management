@@ -2,6 +2,8 @@ import { useState, useEffect } from "react";
 import { Card, Button } from "@serverpanel/ui";
 import api from "@/lib/api";
 import { Activity, RefreshCw, Cpu, MemoryStick, HardDrive, Wifi, ArrowDown, ArrowUp, Clock } from "lucide-react";
+import { LoadHistoryCard } from "@/components/HistoryMiniCharts";
+import TopProcessesCard from "@/components/TopProcessesCard";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from "recharts";
 
 interface DisplayMetrics {
@@ -42,6 +44,7 @@ export default function MonitoringPage() {
   const [historyPeriod, setHistoryPeriod] = useState("24h");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     fetchMetrics();
@@ -113,8 +116,19 @@ export default function MonitoringPage() {
       // Merge by timestamp into a unified timeline
       const timeMap = new Map<string, HistoryPoint>();
 
+      // On multi-day ranges include the date, else same-clock-times on
+      // different days collapse onto one Map key and overwrite each other
+      // (a 7-day trend would smear into a single day).
+      const longRange = historyPeriod === "7d" || historyPeriod === "30d";
       const formatTime = (ts: string) => {
         const d = new Date(ts);
+        if (longRange) {
+          return (
+            d.toLocaleDateString([], { month: "short", day: "numeric" }) +
+            " " +
+            d.toLocaleTimeString([], { hour: "2-digit" })
+          );
+        }
         return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       };
 
@@ -172,7 +186,7 @@ export default function MonitoringPage() {
           </p>
         </div>
         <Button
-          onClick={() => { fetchMetrics(); fetchHistory(); }}
+          onClick={() => { fetchMetrics(); fetchHistory(); setRefreshKey((k) => k + 1); }}
           className="flex items-center gap-2 px-3 py-2 bg-panel-surface border border-panel-border rounded-lg text-panel-muted hover:text-panel-text transition-colors text-sm"
         >
           <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
@@ -437,6 +451,12 @@ export default function MonitoringPage() {
               )}
             </div>
           </Card>
+
+          {/* Load history + top processes */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <LoadHistoryCard refreshKey={refreshKey} period={historyPeriod} />
+            <TopProcessesCard refreshKey={refreshKey} />
+          </div>
         </>
       ) : null}
     </div>
