@@ -23,6 +23,8 @@ import {
 interface MongoConfig {
   storage_engine: string;
   cache_size_gb: number;
+  // Read-only, computed by the backend from this server's RAM.
+  recommended_cache_size_gb?: number;
   max_connections: number;
   journal_enabled: boolean;
   slow_query_threshold_ms: number;
@@ -521,7 +523,26 @@ export default function EditMongoDBConfigPage() {
                   <input className={inp} value={cfg.storage_engine} onChange={(e) => setCfg({ ...cfg, storage_engine: e.target.value })} />
                 </Field>
                 <Field label="Cache Size (GB)" hint="wiredTiger.cacheSizeGB">
-                  <input type="number" step="0.1" className={inp} value={cfg.cache_size_gb} onChange={(e) => setCfg({ ...cfg, cache_size_gb: Number(e.target.value) })} />
+                  <input type="number" step="0.25" min="0.25" className={inp} value={cfg.cache_size_gb} onChange={(e) => setCfg({ ...cfg, cache_size_gb: Number(e.target.value) })} />
+                  {!!cfg.recommended_cache_size_gb && (
+                    cfg.cache_size_gb < cfg.recommended_cache_size_gb / 2 ? (
+                      <p className="text-[11px] text-amber-500 mt-1">
+                        Too small for this server's RAM — when the cache is smaller than your data, every
+                        app sharing this MongoDB slows down. Recommended: {cfg.recommended_cache_size_gb} GB.{" "}
+                        <button
+                          type="button"
+                          className="underline"
+                          onClick={() => setCfg({ ...cfg, cache_size_gb: cfg.recommended_cache_size_gb as number })}
+                        >
+                          Use {cfg.recommended_cache_size_gb} GB
+                        </button>
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-panel-muted mt-1">
+                        Recommended for this server: {cfg.recommended_cache_size_gb} GB
+                      </p>
+                    )
+                  )}
                 </Field>
                 <Field label="Max Connections" hint="net.maxIncomingConnections">
                   <input type="number" className={inp} value={cfg.max_connections} onChange={(e) => setCfg({ ...cfg, max_connections: Number(e.target.value) })} />

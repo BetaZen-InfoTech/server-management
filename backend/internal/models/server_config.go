@@ -30,6 +30,9 @@ type PHPConfig struct {
 type MongoDBConfig struct {
 	StorageEngine        string `json:"storage_engine"`
 	CacheSizeGB          float64 `json:"cache_size_gb"`
+	// RecommendedCacheSizeGB is computed from the box's RAM on every read (never
+	// stored) so the config page can warn when the cache is set too small.
+	RecommendedCacheSizeGB float64 `json:"recommended_cache_size_gb" bson:"-"`
 	MaxConnections       int    `json:"max_connections"`
 	JournalEnabled       bool   `json:"journal_enabled"`
 	SlowQueryThresholdMS int    `json:"slow_query_threshold_ms"`

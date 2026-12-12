@@ -964,6 +964,16 @@ func main() {
 		}
 	}()
 
+	// One-time heal for boxes whose mongod is still pinned to the legacy 0.5 GB
+	// WiredTiger cache (the old config-page default): raise it to the RAM-based
+	// recommendation live, without restarting mongod. A too-small cache on the
+	// shared mongod makes every hosted app slow.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		configService.HealMongoCacheOnBoot(ctx)
+	}()
+
 	// Same boot-recovery for Cloudflare sync jobs: any run left "running" when
 	// the process died is marked failed (sync is idempotent — the operator
 	// re-runs). Mirrors the SSL bulk-job recovery above.

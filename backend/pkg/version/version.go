@@ -9836,9 +9836,40 @@ const (
 	//   broken, so the button can't self-deploy it — the operator must run
 	//   `bzpanel deploy` over SSH ONCE to seat the new binaries; thereafter
 	//   the in-panel Update works.
+	//
+	// 3.1.303 (2026-12-13) — MongoDB cache default scales with RAM (was a flat
+	// 0.5 GB). "server a application gulo eto aste cholche keno" on 189.72.154.9
+	// (32 GB RAM, ~100 hosted apps sharing one mongod): the WHM MongoDB config
+	// page defaulted CacheSizeGB to 0.5 whatever the box size, so the first Save
+	// (to enable remote access) wrote cacheSizeGB: 0.50 into mongod.conf. With
+	// ~2 GB of tenant data and a 512 MB cache, one tenant's un-indexed 2-second
+	// poll (waapiapp.messages COLLSCAN, 1.14 M docs, ~800 ms) re-read the whole
+	// collection each time and evicted every OTHER app's pages: 260 M page
+	// reads in 8 h, mongod pinned at ~60% CPU, tiny createIndexes taking 15-29 s.
+	//   - recommendedMongoCacheGB(MemTotal): RAM/8 rounded to 0.25, clamped to
+	//     [0.5, 8] (0.25 under 2 GB; legacy 0.5 when RAM is unknown). RAM/8, not
+	//     mongod's own ~RAM/2, because the box is shared with the hosted apps.
+	//   - GetMongoDBConfig: the default is now that recommendation, the on-disk
+	//     cacheSizeGB overlays the saved value (so a raw edit / the heal below is
+	//     what the next Save writes back), and the response carries
+	//     recommended_cache_size_gb (bson:"-", never stored).
+	//   - HealMongoCacheOnBoot: one-time (marker in server_config) lift of a
+	//     mongod still on the legacy <=0.5 GB cap to the recommendation —
+	//     applied LIVE via wiredTigerEngineRuntimeConfig (new
+	//     agent.SetMongoCacheSizeRuntime), no mongod restart, then persisted to
+	//     mongod.conf + the saved config. A value the operator raised above 0.5,
+	//     or a conf with no cacheSizeGB line, is left alone.
+	//   - whm EditMongoDBConfigPage: shows the recommendation and an amber
+	//     "too small for this server's RAM" warning with a one-click fix.
+	// Live box already fixed by hand (cache 4 GB at runtime + conf, the missing
+	// createdAt/updatedAt indexes, loopback /etc/hosts for self-called
+	// Cloudflare-proxied API hosts): avg TTFB over 102 vhosts 0.289 s -> 0.038 s.
+	// TestRecommendedMongoCacheGB / TestParseMongodCacheGB /
+	// TestReplaceMongodCacheGB + internal/services + internal/agent tests +
+	// GOOS=linux all-4-binaries + whm tsc green. Not live until bzpanel deploy.
 	Major = 3
 	Minor = 1
-	Patch = 302
+	Patch = 303
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

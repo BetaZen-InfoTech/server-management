@@ -420,6 +420,20 @@ func WriteMongodConf(ctx context.Context, content string) error {
 	return err
 }
 
+// SetMongoCacheSizeRuntime resizes the WiredTiger cache of the RUNNING mongod
+// (no restart, no dropped connections) via wiredTigerEngineRuntimeConfig. The
+// change is not persistent on its own — the caller also writes mongod.conf.
+func SetMongoCacheSizeRuntime(ctx context.Context, gb float64) error {
+	mb := int(gb * 1024)
+	if mb < 256 {
+		mb = 256 // WiredTiger's floor
+	}
+	js := fmt.Sprintf(
+		`const r = db.adminCommand({setParameter: 1, wiredTigerEngineRuntimeConfig: "cache_size=%dM"}); if (!r.ok) { throw new Error(JSON.stringify(r)); }`,
+		mb)
+	return mongoEval(ctx, js)
+}
+
 // MongodHealthy reports whether mongod is active, retrying briefly to let the
 // service finish (re)starting. Auth-agnostic — it only checks the unit is
 // running, which is what protects against a config that won't boot.

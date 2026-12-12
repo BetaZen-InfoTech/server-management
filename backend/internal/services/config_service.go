@@ -412,9 +412,14 @@ func (s *ConfigService) applyMongodChangeSafely(ctx context.Context, mutate func
 // live bindIp / authorization parsed from /etc/mongod.conf so the page
 // reflects reality even after a raw-config edit.
 func (s *ConfigService) GetMongoDBConfig(ctx context.Context) (*models.MongoDBConfig, error) {
+	// The cache default scales with the box's RAM. It used to be a flat 0.5 GB,
+	// which the first "Save" (e.g. to enable remote access) silently wrote into
+	// mongod.conf — throttling the shared mongod on every large server.
+	memTotal, _, _, _ := readMemInfo()
+	recommendedCache := recommendedMongoCacheGB(memTotal)
 	cfg := &models.MongoDBConfig{
 		StorageEngine:        "wiredTiger",
-		CacheSizeGB:          0.5,
+		CacheSizeGB:          recommendedCache,
 		MaxConnections:       65536,
 		JournalEnabled:       true,
 		SlowQueryThresholdMS: 100,
@@ -430,8 +435,14 @@ func (s *ConfigService) GetMongoDBConfig(ctx context.Context) (*models.MongoDBCo
 		FindOne(ctx, bson.M{"key": "mongodb"}).Decode(&doc); err == nil {
 		cfg = &doc.Value
 	}
-	// Overlay the on-disk truth for the two security-relevant fields.
+	cfg.RecommendedCacheSizeGB = recommendedCache
+	// Overlay the on-disk truth for the two security-relevant fields, plus the
+	// cache size (so a raw-config edit or the boot heal is what a later Save
+	// writes back, not a stale saved value).
 	if raw, err := agent.ReadMongodConf(ctx); err == nil {
+		if gb, ok := parseMongodCacheGB(raw); ok {
+			cfg.CacheSizeGB = gb
+		}
 		for _, line := range strings.Split(raw, "\n") {
 			t := strings.TrimSpace(line)
 			switch {
