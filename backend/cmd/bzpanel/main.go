@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -1514,6 +1515,77 @@ func findGoBin() string {
 	return ""
 }
 
+// goBuildEnv returns the environment for a `go build` invocation, hardened so
+// the build works regardless of how bzpanel was launched.
+//
+// Why this exists: `bzpanel deploy` / `rebuild` run fine from an interactive
+// SSH shell because that shell exports HOME/PATH, so the Go toolchain derives
+// GOPATH ($HOME/go) and finds the module cache. But the panel's own
+// **"Update Panel"** self-update runs the SAME build from inside the
+// serverpanel systemd service — a root process with a stripped environment
+// that has no usable HOME. Go's os.UserHomeDir() on Unix reads ONLY $HOME
+// (unlike Node's os.homedir(), which falls back to getpwuid — that's why the
+// frontend npm/turbo step succeeds while `go build` dies). With HOME absent Go
+// can't derive GOPATH and aborts with:
+//
+//	go: module cache not found: neither GOMODCACHE nor GOPATH is set
+//
+// The root cause is purely the missing HOME, so we fix exactly that: resolve a
+// real home (env → passwd db → /root) and set HOME, plus a sane PATH so the
+// linker / git the compiler shells out to resolve under a stripped env. We
+// deliberately do NOT force GOPATH/GOMODCACHE/GOCACHE — once HOME is set Go
+// derives them itself AND still honours any `go env -w` relocation (that config
+// lives in $HOME/.config/go/env, not the environment, and an explicit env var
+// would silently override an operator's relocated module cache). Overridden
+// keys are filtered out of the inherited slice first so there's exactly one of
+// each — glibc getenv returns the FIRST match, so appending an override after
+// an empty inherited value would not take effect.
+func goBuildEnv(goBin string, extra ...string) []string {
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" || home == "/" {
+		if u, err := user.Current(); err == nil && strings.TrimSpace(u.HomeDir) != "" {
+			home = strings.TrimSpace(u.HomeDir)
+		}
+	}
+	if home == "" || home == "/" {
+		home = "/root"
+	}
+
+	// Ensure the go toolchain dir + standard system bins are on PATH so the
+	// linker and the git the compiler shells out to resolve under a stripped
+	// systemd env. Keep any inherited PATH after our prepends.
+	pathParts := []string{filepath.Dir(goBin), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
+	if p := strings.TrimSpace(os.Getenv("PATH")); p != "" {
+		pathParts = append(pathParts, p)
+	}
+
+	override := map[string]string{
+		"HOME": home,
+		"PATH": strings.Join(pathParts, ":"),
+	}
+	for _, kv := range extra {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			override[kv[:i]] = kv[i+1:]
+		}
+	}
+
+	env := make([]string, 0, len(os.Environ())+len(override))
+	for _, kv := range os.Environ() {
+		key := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			key = kv[:i]
+		}
+		if _, dup := override[key]; dup {
+			continue // replaced below so there's exactly one entry per key
+		}
+		env = append(env, kv)
+	}
+	for k, v := range override {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
 // cmdRebuild rebuilds every binary the panel ships (server, agent,
 // bzpanel, seed) AND the frontend SPA bundles from the source tree at
 // /opt/serverpanel and restarts the systemd unit. Idempotent — safe to
@@ -1593,7 +1665,7 @@ func cmdRebuild() error {
 		fmt.Printf("→ building %s ... ", t.bin)
 		c := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", out, t.pkg)
 		c.Dir = backend
-		c.Env = append(os.Environ(), "CGO_ENABLED=0")
+		c.Env = goBuildEnv(goBin, "CGO_ENABLED=0")
 		c.Stdout = os.Stdout
 		c.Stderr = os.Stderr
 		if err := c.Run(); err != nil {
@@ -1684,7 +1756,7 @@ func rebuildMailSuite(goBin string) error {
 	newBin := liveBin + ".new"
 	bc := exec.Command(goBin, "build", "-ldflags=-s -w", "-o", newBin, "./cmd/server")
 	bc.Dir = beDir
-	bc.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
+	bc.Env = goBuildEnv(goBin, "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
 	bc.Stdout = os.Stdout
 	bc.Stderr = os.Stderr
 	if err := bc.Run(); err != nil {

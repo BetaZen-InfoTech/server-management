@@ -226,8 +226,20 @@ func (h *MaintenanceHandler) PanelUpdateApply(c *fiber.Ctx) error {
 
 	// Paths are server-controlled constants (no user input reaches the shell).
 	script := fmt.Sprintf("umask 077; '%s' deploy > '%s' 2>&1; echo EXIT=$? >> '%s'", bz, logPath, logPath)
+	// systemd-run launches the transient unit with a stripped environment. For a
+	// root unit without User= systemd does not reliably export HOME, and the Go
+	// toolchain reads ONLY $HOME to derive GOPATH — with it absent `go build`
+	// aborts with "module cache not found: neither GOMODCACHE nor GOPATH is set"
+	// (npm/turbo survive because Node falls back to getpwuid). Setting HOME here
+	// gives the whole deploy (git, npm, go) a correct environment; goBuildEnv in
+	// bzpanel is the belt to this suspenders.
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" || home == "/" {
+		home = "/root"
+	}
 	cmd := exec.Command(sdRun,
 		"--unit="+unit, "--collect",
+		"--setenv=HOME="+home,
 		"--description=Betazen panel self-update",
 		"/bin/bash", "-lc", script)
 	if out, err := cmd.CombinedOutput(); err != nil {

@@ -9804,9 +9804,41 @@ const (
 	//   Built via multi-agent (2× Sonnet build + Haiku verify + Opus design
 	//   review — NO-GO on the 7d truncation, fixed here + re-verified green).
 	//   Not live until bzpanel deploy.
+	//
+	// 3.1.302 (2026-12-13) — FIX: in-panel "Update Panel" self-update failed
+	// with `go: module cache not found: neither GOMODCACHE nor GOPATH is set`
+	// / `bzpanel: build server: exit status 1`.
+	//
+	// Root cause: the "Update Panel" button runs `bzpanel deploy` inside a
+	// transient systemd unit spawned from the serverpanel service — a root
+	// process whose environment has no usable HOME. Go's os.UserHomeDir() on
+	// Unix reads ONLY $HOME, so without it the toolchain can't derive GOPATH
+	// and every `go build` aborts. (The frontend npm/turbo step survived
+	// because Node's os.homedir() falls back to getpwuid; Go does not — which
+	// is exactly why the operator saw the SPA bundles refresh and then only
+	// the Go builds die.) The manual SSH `bzpanel deploy` never hit this
+	// because an interactive login shell already exports HOME=/root.
+	//   - cmd/bzpanel: new goBuildEnv() resolves a real home (env → passwd db
+	//     → /root) and sets HOME + a sane PATH on BOTH `go build` execs (the
+	//     cmdRebuild 4-binary loop + rebuildMailSuite). It deliberately does
+	//     NOT force GOPATH/GOMODCACHE/GOCACHE — once HOME is set Go derives
+	//     them itself and still honours any `go env -w` cache relocation.
+	//     Overridden keys are filtered from the inherited env first so there's
+	//     exactly one of each (glibc getenv returns the first match).
+	//   - internal/handlers/panel_update.go: the self-update's systemd-run now
+	//     passes --setenv=HOME=<home> so the whole deploy (git/npm/go) gets a
+	//     correct environment — belt-and-suspenders with goBuildEnv.
+	//   No behaviour change for the interactive SSH deploy (HOME=/root already
+	//   → identical effective env). Reviewed by an Opus adversarial pass (one
+	//   LOW go-env-override regression it found is fixed here). build+vet+
+	//   handler tests green.
+	//   BOOTSTRAP: the fix lives in the very binaries that are currently
+	//   broken, so the button can't self-deploy it — the operator must run
+	//   `bzpanel deploy` over SSH ONCE to seat the new binaries; thereafter
+	//   the in-panel Update works.
 	Major = 3
 	Minor = 1
-	Patch = 301
+	Patch = 302
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The
