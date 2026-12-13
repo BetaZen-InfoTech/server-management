@@ -37,6 +37,7 @@ type WHMHandlers struct {
 	Branding     *handlers.BrandingHandler
 	HomePage     *handlers.HomePageHandler
 	Maintenance  *handlers.MaintenanceHandler
+	DiskCleanup  *handlers.DiskCleanupHandler
 	Deploy       *handlers.DeployHandler
 	Project      *handlers.ProjectHandler
 	User         *handlers.AuthHandler
@@ -780,6 +781,16 @@ func RegisterWHMRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database, h
 	maint.Get("/panel-update/status", middleware.RequireRole("vendor_owner"), h.Maintenance.PanelUpdateStatus)
 	maint.Post("/domains/:domain/enable",middleware.RequirePermission("domain.manage"), h.Maintenance.EnableDomain)
 	maint.Post("/domains/:domain/disable", middleware.RequirePermission("domain.manage"), h.Maintenance.DisableDomain)
+
+	// Disk Cleanup — scan for reclaimable space (old rotated logs, apt cache,
+	// expired File Manager trash, soft-deleted deploy dirs, old DR bundles) and
+	// delete it on explicit request. OWNER-ONLY, like the panel self-update:
+	// it deletes files across every tenant and runs as root.
+	cleanup := whm.Group("/disk-cleanup", middleware.RequireRole("vendor_owner"))
+	cleanup.Get("/", h.DiskCleanup.Scan)
+	cleanup.Get("/usage", h.DiskCleanup.Usage)
+	cleanup.Post("/clean", h.DiskCleanup.Clean)
+	cleanup.Post("/delete-file", h.DiskCleanup.DeleteFile)
 
 	// Deploy Software (Projects) — replaces the legacy /deploy page. Every
 	// route is gated on the same `deploy.manage` permission that guarded the

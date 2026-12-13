@@ -9867,9 +9867,62 @@ const (
 	// TestRecommendedMongoCacheGB / TestParseMongodCacheGB /
 	// TestReplaceMongodCacheGB + internal/services + internal/agent tests +
 	// GOOS=linux all-4-binaries + whm tsc green. Not live until bzpanel deploy.
+	//
+	// 3.1.304 (2026-12-13) — WHM "Disk Cleanup" page (Server → Disk Cleanup,
+	// owner only). "ei sob delete korar system ache admin panel a?" — until now
+	// freeing a full disk meant SSH: on 189.72.154.9 the disk sat at 88% (a
+	// 61 GB stray migration.tar, old DR bundles, expired File Manager trash,
+	// apt cache) and the nightly backup had been failing on ENOSPC for a week.
+	// The page shows what is reclaimable and deletes ONLY what the owner ticks
+	// and confirms — nothing here ever runs on a timer.
+	//   - GET  /whm/disk-cleanup        scan (read-only): disk bar + categories
+	//     + stray large files (>= 500 MB, idle >= 1 h, in /home /root /tmp
+	//     /var/tmp). `partial` when the 90 s scan budget ran out.
+	//   - POST /whm/disk-cleanup/clean  {categories:[...]} — the request names
+	//     categories, never paths; every category is RE-SCANNED server-side.
+	//     Categories: removed/failed deploy dirs (*.deleted-<ts> / *.failed-<ts>
+	//     older than 7 d — the sweep softDeleteDir's comment promised), File
+	//     Manager trash older than 15 d (admin + every account), rotated logs
+	//     older than a day, apt cache (`apt-get clean`), incomplete DR bundles
+	//     in work/ (> 6 h old), older DR bundles, systemd journal (keep 200 MB).
+	//     The last two are "caution" and unticked by default. One run at a
+	//     time (409 while busy), 9-minute budget.
+	//   - POST /whm/disk-cleanup/delete-file {path} — one stray large file; the
+	//     path must match a fresh scan exactly, plain unlink of a regular file.
+	//   - GET  /whm/disk-cleanup/usage  "what is using the disk": nice'd
+	//     `du -x` of the main system dirs + each home, cached 10 min.
+	//   Safety, hardened after an Opus security review (verdict was NO-GO on
+	//   the first draft; findings 1-6, 8, 9 fixed here):
+	//   - A DR bundle only counts as a backup when its .sha256 sidecar exists
+	//     (bzpanel-backup.sh writes it last). DRBackup gains has_checksum; a
+	//     bundle without it is never the "newest backup we keep" and is never
+	//     offered for deletion. This is a real incident, not theory: during the
+	//     manual cleanup the newest file WAS a truncated bundle from the failed
+	//     run, it was kept, and the four good bundles were deleted. The Backups
+	//     page now badges such a bundle "Unverified — no checksum".
+	//   - Anything inside an account home is deleted with THAT account's
+	//     uid/gid (setpriv … rm -rf --one-file-system), never as root, so a
+	//     tenant swapping a directory for a symlink between scan and delete
+	//     gains nothing. The identity comes from the home directory's OWNER and
+	//     must be a hosting uid (>= 1000, not nobody) — a directory merely
+	//     NAMED /home/mongodb or /home/root never becomes a privileged delete.
+	//   - Root-side log deletes go through os.Root on /var/log and only unlink
+	//     a regular file (no RemoveAll); log dirs owned by a hosting account
+	//     are skipped. auth.log / wtmp / btmp / lastlog / faillog / sudo /
+	//     fail2ban / audit are never offered.
+	//   - A trash item that could not be fully removed keeps its .meta.json
+	//     (otherwise it vanished from the trash list while still on disk);
+	//     directory reads are batched and ctx-aware (a tenant cannot balloon
+	//     panel memory with a million entries); rm stderr is capped.
+	//   Not covered yet: *.no-git-<ts> / .src / .reclone deploy leftovers.
+	// internal/services/disk_cleanup_service.go (+ _owner_unix/_owner_other,
+	// 21 TestDiskCleanup_* tests), handlers/disk_cleanup_handler.go, whm
+	// DiskCleanupPage + sidebar entry. internal/services + agent + handlers
+	// tests, GOOS=linux all-4-binaries, go vet, whm tsc green. Not live until
+	// bzpanel deploy (needs the frontend build too).
 	Major = 3
 	Minor = 1
-	Patch = 303
+	Patch = 304
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

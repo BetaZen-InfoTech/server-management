@@ -10,7 +10,7 @@ import {
   FileText, Clock, FolderOpen, Key, Cpu, HardDrive,
   Bell, ClipboardList, Settings, Wrench, Users,
   TerminalSquare, Box, Server, ArrowLeftRight, Building2, Rocket, Gauge,
-  FileCode2, Power, RotateCcw, UserCircle, BarChart3, Code2, BookOpen, Mails, Cloud
+  FileCode2, Power, RotateCcw, UserCircle, BarChart3, Code2, BookOpen, Mails, Cloud, Eraser
 } from "lucide-react";
 
 interface NavItem extends SidebarItem {
@@ -70,6 +70,7 @@ const navItems: NavItem[] = [
   { section: "Server", label: "Resources", icon: <HardDrive size={18} />, path: "/resources", adminOnly: true },
   { section: "Server", label: "Software", icon: <Package size={18} />, path: "/software", adminOnly: true },
   { section: "Server", label: "Backups", icon: <Archive size={18} />, path: "/backups" },
+  { section: "Server", label: "Disk Cleanup", icon: <Eraser size={18} />, path: "/disk-cleanup", adminOnly: true },
   { section: "Server", label: "Transfer", icon: <ArrowLeftRight size={18} />, path: "/transfer", adminOnly: true },
   // Transfer Tokens — minted on THIS server when it's the source of a
   // migration. The destination panel pastes them in step 1 of its

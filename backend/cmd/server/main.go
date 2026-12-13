@@ -405,6 +405,7 @@ func main() {
 	homePageService := services.NewHomePageService(db)
 	homePageHandler := handlers.NewHomePageHandler(homePageService)
 	maintenanceHandler := handlers.NewMaintenanceHandler(maintenanceService)
+	diskCleanupHandler := handlers.NewDiskCleanupHandler(services.NewDiskCleanupService(backupService))
 	deployHandler := handlers.NewDeployHandler(deployService)
 	projectHandler := handlers.NewProjectHandler(projectService)
 	dashboardHandler := handlers.NewDashboardHandler(dashboardService)
@@ -668,6 +669,7 @@ func main() {
 		Branding:     brandingHandler,
 		HomePage:     homePageHandler,
 		Maintenance:  maintenanceHandler,
+		DiskCleanup:  diskCleanupHandler,
 		Deploy:       deployHandler,
 		Project:      projectHandler,
 		User:         authHandler,

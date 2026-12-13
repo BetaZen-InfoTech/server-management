@@ -65,6 +65,9 @@ interface DRBackup {
   // true when the bundle is a leftover in the work/ staging dir from a backup
   // run that failed before encrypt/move — safe to delete to reclaim disk.
   incomplete?: boolean;
+  // false when the bundle has no .sha256 sidecar: the backup run died before
+  // finishing (or is still writing) — not a recovery point to rely on.
+  has_checksum?: boolean;
 }
 
 export default function BackupsPage() {
@@ -510,6 +513,9 @@ export default function BackupsPage() {
                       {b.name}
                       {b.incomplete && (
                         <span className="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs bg-red-500/10 text-red-400 border border-red-500/20 align-middle" title="Left in the staging folder by a failed/partial backup run — not a usable backup. Safe to delete to reclaim disk.">Incomplete</span>
+                      )}
+                      {!b.incomplete && b.has_checksum === false && (
+                        <span className="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs bg-amber-500/10 text-amber-400 border border-amber-500/20 align-middle" title="This bundle has no checksum file. The backup writes the checksum last, so the run either failed part-way (e.g. the disk filled up) or is still in progress. Do not rely on it as a recovery point.">Unverified — no checksum</span>
                       )}
                     </td>
                     <td className="px-4 py-2 text-panel-muted whitespace-nowrap">{new Date(b.modified_at).toLocaleString()}</td>

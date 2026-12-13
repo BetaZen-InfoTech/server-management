@@ -43,6 +43,11 @@ type DRBackup struct {
 	// i.e. left behind by a backup run that failed before encrypt/move. These
 	// are safe to delete (a successful run writes the real bundle to LOCAL_DIR).
 	Incomplete bool `json:"incomplete"`
+	// HasChecksum is true when the bundle's ".sha256" sidecar exists. The backup
+	// script writes the bundle straight into LOCAL_DIR and the sidecar LAST, so
+	// a bundle without one is a run that died mid-encrypt (e.g. disk full) or is
+	// still being written — it must never be counted as a recovery point.
+	HasChecksum bool `json:"has_checksum"`
 }
 
 // drBackupDir resolves where DR bundles live: BZ_BACKUP_LOCAL_DIR from
@@ -176,12 +181,14 @@ func scanDRBackups(dir string) ([]DRBackup, error) {
 		if err != nil {
 			continue
 		}
+		sum, serr := os.Stat(filepath.Join(dir, name+".sha256"))
 		out = append(out, DRBackup{
-			Name:       name,
-			Size:       info.Size(),
-			SizeHuman:  drHumanSize(info.Size()),
-			ModifiedAt: info.ModTime(),
-			Encrypted:  strings.HasSuffix(name, ".enc"),
+			Name:        name,
+			Size:        info.Size(),
+			SizeHuman:   drHumanSize(info.Size()),
+			ModifiedAt:  info.ModTime(),
+			Encrypted:   strings.HasSuffix(name, ".enc"),
+			HasChecksum: serr == nil && sum.Mode().IsRegular() && sum.Size() > 0,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ModifiedAt.After(out[j].ModifiedAt) })

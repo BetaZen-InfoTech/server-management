@@ -33,6 +33,7 @@ import NotificationsPage from "@/pages/NotificationsPage";
 import AuditPage from "@/pages/AuditPage";
 import ConfigPage from "@/pages/ConfigPage";
 import MaintenancePage from "@/pages/MaintenancePage";
+import DiskCleanupPage from "@/pages/DiskCleanupPage";
 import DeploySoftwarePage from "@/pages/DeploySoftwarePage";
 import UsersPage from "@/pages/UsersPage";
 import VendorsPage from "@/pages/VendorsPage";
@@ -135,6 +136,7 @@ export default function App() {
           <Route path="/config" element={<ConfigPage />} />
           <Route path="/server-settings" element={<ServerSettingsPage />} />
           <Route path="/maintenance" element={<MaintenancePage />} />
+          <Route path="/disk-cleanup" element={<DiskCleanupPage />} />
           <Route path="/deploy-software" element={<DeploySoftwarePage />} />
           <Route path="/users" element={<UsersPage />} />
           <Route path="/vendors" element={<VendorsPage />} />
