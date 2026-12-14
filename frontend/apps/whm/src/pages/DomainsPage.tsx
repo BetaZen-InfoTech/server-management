@@ -578,7 +578,9 @@ export default function DomainsPage() {
     }
     setCreating(true);
     try {
-      await api.post("/domains", form);
+      // Adding a domain also issues its SSL certificate (with retries), which
+      // can take well over the client's default 30s.
+      await api.post("/domains", form, { timeout: 300000 });
       toast.success(`Domain ${form.domain} created successfully`);
       setShowAddModal(false);
       setForm({
@@ -595,6 +597,9 @@ export default function DomainsPage() {
     } catch (err: any) {
       const msg = err.response?.data?.error?.message || "Failed to create domain";
       toast.error(msg);
+      // A timeout, or "already exists", means the domain may be on the server
+      // although this list does not show it yet.
+      fetchDomains();
     } finally {
       setCreating(false);
     }

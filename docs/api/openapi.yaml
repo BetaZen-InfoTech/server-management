@@ -703,6 +703,7 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - properties: { data: { $ref: "#/components/schemas/Domain" } }
         "403": { description: Token lacks `domain:write` scope }
+        "409": { description: "`CONFLICT` — the domain is already on this server (nothing was changed)" }
 
   # ── External — DNS records ───────────────────────────────────────
   /api/v1/external/dns/{domain}:

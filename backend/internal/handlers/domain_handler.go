@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
@@ -129,6 +130,9 @@ func (h *DomainHandler) Create(c *fiber.Ctx) error {
 		return response.BadRequest(c, "Validation failed", errs)
 	}
 	domain, err := h.service.Create(c.UserContext(), &req)
+	if errors.Is(err, services.ErrDomainExists) {
+		return response.Conflict(c, err.Error())
+	}
 	if err != nil {
 		return response.InternalError(c, err.Error())
 	}
@@ -527,6 +531,9 @@ func (h *DomainHandler) CPanelCreate(c *fiber.Ctx) error {
 		return response.BadRequest(c, "Validation failed", errs)
 	}
 	domain, err := h.service.Create(c.UserContext(), &req)
+	if errors.Is(err, services.ErrDomainExists) {
+		return response.Conflict(c, err.Error())
+	}
 	if err != nil {
 		return response.InternalError(c, err.Error())
 	}

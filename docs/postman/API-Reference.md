@@ -595,6 +595,8 @@ Recent delivery attempts across every endpoint visible to the caller.
 
 **Response — 201 Created** — single [`Domain`](#domain).
 
+**Response — 409 Conflict** (`CONFLICT`) — the domain is already on this server. Nothing is changed. (Before v3.1.306 this was a 400.)
+
 **Side effects** — creates the home directory (`/home/<user>/domains/<domain>/public_html`), PHP-FPM pool, nginx vhost (HTTP-only initially), DNS zone / records (A + `www` CNAME; mail records only when opted in), sets disk quota (if provided). Fires `domain.created` webhook event.
 
 ---

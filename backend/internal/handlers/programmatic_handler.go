@@ -77,6 +77,9 @@ func (h *ProgrammaticHandler) CreateDomain(c *fiber.Ctx) error {
 	// row was created manually from the panel).
 	req.Source = "api"
 	dom, err := h.domains.Create(c.UserContext(), &req)
+	if errors.Is(err, services.ErrDomainExists) {
+		return response.Conflict(c, err.Error())
+	}
 	if err != nil {
 		return response.BadRequest(c, err.Error(), nil)
 	}

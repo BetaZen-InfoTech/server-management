@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -59,7 +60,9 @@ type DomainService struct {
 // SetCloudflareAutoConnect wires the fire-and-forget Cloudflare auto-connect
 // hook. Called once from main.go. Optional — nil means new domains are not
 // auto-connected (the operator connects them manually).
-func (s *DomainService) SetCloudflareAutoConnect(fn func(domain string)) { s.cloudflareAutoConnect = fn }
+func (s *DomainService) SetCloudflareAutoConnect(fn func(domain string)) {
+	s.cloudflareAutoConnect = fn
+}
 
 // SetDefaultDNSProviderResolver wires the resolver for the global "Default DNS
 // Provider" setting, consulted when a create request omits dns_provider.
@@ -93,9 +96,9 @@ func (s *DomainService) resolveDNSProvider(reqProvider string) string {
 // nature rather than getting an independent provider.
 func (s *DomainService) zoneProvider(ctx context.Context, domain string) string {
 	var z struct {
-		Provider          string  `bson:"provider"`
-		CFZoneID          string  `bson:"cf_zone_id"`
-		CloudflareEnabled *bool   `bson:"cloudflare_enabled"`
+		Provider          string `bson:"provider"`
+		CFZoneID          string `bson:"cf_zone_id"`
+		CloudflareEnabled *bool  `bson:"cloudflare_enabled"`
 	}
 	err := s.db.Collection(database.ColDNSZones).
 		FindOne(ctx, bson.M{"domain": strings.ToLower(strings.TrimSpace(domain))}).Decode(&z)
@@ -362,6 +365,40 @@ func NormalizeDNSProvider(p string) string {
 	}
 }
 
+// ErrDomainExists is returned by Create when the panel already has the domain.
+var ErrDomainExists = errors.New("domain already exists")
+
+// domainExistsError is the message a caller sees for a domain the panel already
+// has. The owning account is named only when the caller may see it: a vendor must
+// not learn who else on the server holds a domain.
+func domainExistsError(domain, owner string, ownerVisible bool) error {
+	if !ownerVisible || owner == "" {
+		return fmt.Errorf("%w: %s is already on this server", ErrDomainExists, domain)
+	}
+	return fmt.Errorf("%w: %s is already on this server under account %q. Refresh the Domains list to see it; to move it to another account, delete it there first", ErrDomainExists, domain, owner)
+}
+
+// ensureDomainNotTaken must pass BEFORE Create touches the disk: the steps after
+// it remove and rewrite the domain's nginx vhost and PHP pool, so a duplicate
+// caught only by the unique index on insert has already replaced the live site's
+// config with an empty one, possibly under another account.
+func (s *DomainService) ensureDomainNotTaken(ctx context.Context, domain string) error {
+	var existing models.Domain
+	err := s.db.Collection(database.ColDomains).FindOne(ctx, bson.M{"domain": domain},
+		options.FindOne().SetProjection(bson.M{"user": 1})).Decode(&existing)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("could not check whether %s already exists: %w", domain, err)
+	}
+	visible := true
+	if scope := GetCallerScope(ctx); scope != nil {
+		visible = scope.AssertOwns(ctx, s.db, existing.User) == nil
+	}
+	return domainExistsError(domain, existing.User, visible)
+}
+
 func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequest) (*models.Domain, error) {
 	// setupWarnings accumulates non-fatal status messages from the
 	// zone / mail / SSL / mailbox sub-flows. Pre-3.1.16 these went
@@ -418,6 +455,10 @@ func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequ
 		if err := scope.AssertOwns(ctx, s.db, req.User); err != nil {
 			return nil, fmt.Errorf("you don't have permission to create domains under %q", req.User)
 		}
+	}
+
+	if err := s.ensureDomainNotTaken(ctx, req.Domain); err != nil {
+		return nil, err
 	}
 
 	// Ensure the Linux system user exists BEFORE we create + chown the domain
@@ -528,6 +569,10 @@ func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequ
 
 	col := s.db.Collection(database.ColDomains)
 	result, err := col.InsertOne(ctx, domain)
+	if mongo.IsDuplicateKeyError(err) {
+		// Two creates of the same name raced past ensureDomainNotTaken.
+		return nil, domainExistsError(req.Domain, "", false)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to save domain record: %w", err)
 	}
@@ -1150,11 +1195,11 @@ func (s *DomainService) Delete(ctx context.Context, id string) error {
 			// remove the `api.users.example.com` A record).
 			subPart := strings.TrimSuffix(domain.Domain, "."+parentDomain)
 			subPartTargets := map[string]bool{
-				subPart:                       true,
-				"www." + subPart:              true,
-				"cname." + subPart:            true,
-				"_dmarc." + subPart:           true,
-				"mail._domainkey." + subPart:  true,
+				subPart:                      true,
+				"www." + subPart:             true,
+				"cname." + subPart:           true,
+				"_dmarc." + subPart:          true,
+				"mail._domainkey." + subPart: true,
 			}
 			records, _ := s.dns.ListRecords(ctx, parentDomain)
 			for _, r := range records {
@@ -1914,7 +1959,7 @@ type rdapResponse struct {
 		EventDate   string `json:"eventDate"`   // RFC 3339
 	} `json:"events"`
 	Entities []struct {
-		Roles      []string        `json:"roles"`     // includes "registrar"
+		Roles      []string          `json:"roles"` // includes "registrar"
 		VCardArray []json.RawMessage `json:"vcardArray"`
 		PublicIDs  []struct {
 			Type       string `json:"type"`

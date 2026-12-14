@@ -276,6 +276,8 @@ export default function DomainsPage() {
     }
     setSubmitting(true);
     try {
+      // Adding a domain also issues its SSL certificate (with retries), which
+      // can take well over the client's default 30s.
       await api.post("/domains", {
         domain: addForm.domain.trim(),
         type: addForm.type,
@@ -284,13 +286,16 @@ export default function DomainsPage() {
         dns_provider: addForm.dns_provider,
         cf_proxy: addForm.cf_proxy,
         subdomain_mail: addForm.subdomain_mail,
-      });
+      }, { timeout: 300000 });
       toast.success("Domain added");
       setShowAdd(false);
       setAddForm({ domain: "", type: "addon", environment: "prod", php_version: "8.2", dns_provider: "powerdns", cf_proxy: "on", subdomain_mail: false });
       fetchDomains();
     } catch (err: any) {
       toast.error(err?.response?.data?.error?.message || err?.response?.data?.message || "Failed to add domain");
+      // A timeout, or "already exists", means the domain may be on the server
+      // although this list does not show it yet.
+      fetchDomains();
     } finally {
       setSubmitting(false);
     }

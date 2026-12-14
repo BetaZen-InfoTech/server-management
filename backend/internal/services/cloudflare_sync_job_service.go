@@ -2,6 +2,8 @@ package services
 
 import (
 	"context"
+	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -306,6 +308,17 @@ func (s *CloudflareSyncJobService) reconcileDomain(ctx context.Context, provider
 	// local record's ProxyMode. resolveProxied combines record → zone → system.
 	zoneMode := s.cf.ZoneProxyMode(ctx, domain)
 
+	// Subdomains without mail: their left-over MX / SPF / DKIM / DMARC rows are
+	// never pushed. On a lookup error the sync stops for this domain rather than
+	// guess — guessing wrong either way adds unwanted records or drops real ones.
+	mailOff, err := s.mailOffSubdomains(ctx, domain)
+	if err != nil {
+		it.Error = err.Error()
+		s.appendEvent(job, "error", domain, "check which subdomains have mail failed: "+err.Error())
+		return
+	}
+	mailSkipped := 0
+
 	type key struct{ typ, name string }
 	localGroups := map[key]map[string]models.DNSRecord{}
 	for _, r := range localRecs {
@@ -392,6 +405,18 @@ func (s *CloudflareSyncJobService) reconcileDomain(ctx context.Context, provider
 		}
 
 		toCreate := extrasSorted(lv, cv)
+		if len(mailOff) > 0 {
+			wanted := toCreate[:0]
+			for _, v := range toCreate {
+				if host, ok := mailRecordHost(lv[v], domain); ok && mailOff[host] {
+					mailSkipped++
+					it.Skipped++
+					continue
+				}
+				wanted = append(wanted, v)
+			}
+			toCreate = wanted
+		}
 		cfExtra := cfExtrasSorted(cv, lv)
 
 		// Pair create-vs-extra as in-place UPDATEs (preserves record ids).
@@ -460,11 +485,69 @@ func (s *CloudflareSyncJobService) reconcileDomain(ctx context.Context, provider
 		}
 	}
 
+	if mailSkipped > 0 {
+		s.appendEvent(job, "info", domain, fmt.Sprintf("%d mail record(s) not sent: their subdomains have no mail (use Enable Mail on the subdomain to add it)", mailSkipped))
+	}
+
 	// Mark the local zone synced.
 	_, _ = s.db.Collection(database.ColDNSZones).UpdateOne(ctx,
 		bson.M{"domain": domain},
 		bson.M{"$set": bson.M{"sync_state": "synced", "last_sync_at": time.Now(), "last_error": ""}},
 	)
+}
+
+// mailRecordHost returns the hostname a local mail record serves ("_dmarc.shop",
+// "mail._domainkey.shop" and the A record "mail.shop" all serve shop.<zone>), and
+// false for a record that is not a mail record.
+func mailRecordHost(r models.DNSRecord, zone string) (string, bool) {
+	if !isMailRecord(r.Type, r.Name, r.Value, "") {
+		return "", false
+	}
+	host := normalizeName(r.Name, zone)
+	if i := strings.Index(host, "._domainkey."); i >= 0 {
+		host = host[i+len("._domainkey."):]
+	}
+	host = strings.TrimPrefix(host, "_dmarc.")
+	if strings.EqualFold(r.Type, "A") || strings.EqualFold(r.Type, "AAAA") {
+		host = strings.TrimPrefix(host, "mail.")
+	}
+	return host, true
+}
+
+// mailOffSubdomains returns the hosted subdomains of zone that have no mail: mail
+// is off on the domain AND no mailbox or forwarder uses it. Both are required
+// because domains created before the mail flag existed carry no flag, yet may have
+// live mailboxes. The zone's own apex is never included, nor is a name the panel
+// does not host as a domain.
+func (s *CloudflareSyncJobService) mailOffSubdomains(ctx context.Context, zone string) (map[string]bool, error) {
+	off := map[string]bool{}
+	cur, err := s.db.Collection(database.ColDomains).Find(ctx,
+		bson.M{"domain": bson.M{"$regex": "\\." + regexp.QuoteMeta(zone) + "$", "$options": "i"}, "mail": bson.M{"$ne": true}},
+		options.Find().SetProjection(bson.M{"domain": 1}))
+	if err != nil {
+		return nil, err
+	}
+	var rows []models.Domain
+	if err := cur.All(ctx, &rows); err != nil {
+		return nil, err
+	}
+	for _, d := range rows {
+		off[normalizeDomain(d.Domain)] = true
+	}
+	if len(off) == 0 {
+		return off, nil
+	}
+	for col, field := range map[string]string{database.ColMailboxes: "email", database.ColForwarders: "source"} {
+		used, err := s.db.Collection(col).Distinct(ctx, field, bson.M{})
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range used {
+			addr, _ := v.(string)
+			delete(off, normalizeDomain(addr[strings.LastIndex(addr, "@")+1:]))
+		}
+	}
+	return off, nil
 }
 
 // stampLocalRecord records the Cloudflare record id + managed_by classification
