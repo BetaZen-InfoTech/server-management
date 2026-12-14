@@ -453,6 +453,12 @@ func (s *ProjectService) Provision(ctx context.Context, req *models.ProvisionPro
 	}
 	req.GitBranch = branch
 
+	if u := strings.TrimSpace(req.User); u != "" {
+		if err := assertRunAs(ctx, s.db, u); err != nil {
+			return nil, err
+		}
+	}
+
 	proj, err := s.Create(ctx, &models.CreateProjectRequest{
 		Name:        req.Name,
 		Description: req.Description,
@@ -1738,6 +1744,14 @@ func (s *ProjectService) AddService(ctx context.Context, projectID string, req *
 		return s.lookupDomainOwner(ctx, d)
 	}); err != nil {
 		return nil, err
+	}
+
+	// On an unpinned project the request's user is taken as-is, so it has to be
+	// one the caller owns. (A pinned project was checked at Provision.)
+	if proj.User == "" && req.User != "" {
+		if err := assertRunAs(ctx, s.db, req.User); err != nil {
+			return nil, err
+		}
 	}
 
 	if req.User == "" {

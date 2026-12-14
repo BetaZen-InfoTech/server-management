@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/betazeninfotech/whm-cpanel-management/internal/agent"
 	"github.com/betazeninfotech/whm-cpanel-management/internal/database"
 	"github.com/betazeninfotech/whm-cpanel-management/internal/models"
 	"github.com/betazeninfotech/whm-cpanel-management/pkg/constants"
+	"github.com/rs/zerolog/log"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -57,11 +59,31 @@ func TenantUsernames(ctx context.Context, db *mongo.Database, tenantHex string) 
 	}
 	out := make([]string, 0, len(users))
 	for _, u := range users {
-		if u.Username != "" {
+		if runnableUsername(u.Username) {
 			out = append(out, u.Username)
 		}
 	}
 	return out, nil
+}
+
+// runnableUsername reports whether a tenant may act as username on the server.
+// A panel row named after a system account (created before such names were
+// refused, or migrated in) never confers ownership of that account.
+func runnableUsername(username string) bool {
+	if username == "" {
+		return false
+	}
+	if err := agent.AssertHostingAccount(username); err != nil {
+		log.Warn().Err(err).Str("user", username).Msg("ignoring panel username that maps to a system account")
+		return false
+	}
+	return true
+}
+
+// assertRunAs rejects a request that names a Linux account the caller does not
+// own. No-op for the platform owner and for internal calls with no scope.
+func assertRunAs(ctx context.Context, db *mongo.Database, username string) error {
+	return GetCallerScope(ctx).AssertOwns(ctx, db, username)
 }
 
 // ApplyResourceScope wraps a resource filter with a tenant restriction. For
@@ -344,6 +366,9 @@ func LookupOwnUsername(ctx context.Context, db *mongo.Database, userIDHex string
 	var user models.User
 	if err := db.Collection(database.ColUsers).FindOne(ctx, bson.M{"_id": oid}).Decode(&user); err != nil {
 		return "", err
+	}
+	if !runnableUsername(user.Username) {
+		return "", fmt.Errorf("no linux account is provisioned for this user")
 	}
 	return user.Username, nil
 }

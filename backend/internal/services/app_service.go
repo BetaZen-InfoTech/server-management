@@ -262,6 +262,9 @@ func (s *AppService) Deploy(ctx context.Context, req *models.DeployAppRequest) (
 	}
 
 	// --- 4. Ensure system user exists ------------------------------------
+	if err := assertRunAs(ctx, s.db, req.User); err != nil {
+		return nil, err
+	}
 	if err := ensureUser(ctx, req.User); err != nil {
 		return nil, err
 	}

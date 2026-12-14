@@ -99,6 +99,11 @@ func ensureUser(ctx context.Context, user string) error {
 	if user == "" {
 		return fmt.Errorf("system user is required")
 	}
+	// The existence check below treats ANY existing account as ready to use, so
+	// without this a caller could provision onto (and run code as) root.
+	if err := agent.AssertHostingAccount(user); err != nil {
+		return err
+	}
 	// Check if user exists via `id`
 	if _, err := agent.RunCommand(ctx, "id", user); err == nil {
 		return nil

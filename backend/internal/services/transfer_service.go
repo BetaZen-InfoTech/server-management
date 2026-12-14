@@ -1735,9 +1735,11 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 				fmt.Sprintf(`(stat -c '%%U' /home/*/domains/%s 2>/dev/null; stat -c '%%U' /home/*/public_html 2>/dev/null) | grep -v -- '-del-' | head -1`, domain)); err == nil {
 				sysUser = strings.TrimSpace(result.Output)
 			}
-			if sysUser == "" || sysUser == "root" {
+			// A source owner that is a system account here must not receive the
+			// site's files or PHP pool.
+			if sysUser == "" || agent.AssertHostingAccount(sysUser) != nil {
 				s.addLog(ctx, jobID, "info",
-					fmt.Sprintf("Skipping %s — no /home/*/domains/%s on source (likely a www-alias or panel vhost)", domain, domain),
+					fmt.Sprintf("Skipping %s — no eligible /home/*/domains/%s owner on source (www-alias, panel vhost, or a system account)", domain, domain),
 					"files")
 				continue
 			}
@@ -1771,7 +1773,7 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 					continue
 				}
 				pu := parts[2]
-				if pu == "" || pu == "root" || strings.Contains(pu, "-del-") {
+				if pu == "" || agent.AssertHostingAccount(pu) != nil || strings.Contains(pu, "-del-") {
 					continue
 				}
 				if _, seen := userToDomains[pu]; seen {

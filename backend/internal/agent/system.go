@@ -9,6 +9,9 @@ import (
 )
 
 func CreateLinuxUser(ctx context.Context, username, password string) error {
+	if err := AssertUsernameAssignable(username); err != nil {
+		return err
+	}
 	if _, err := RunCommand(ctx, "useradd", "-m", "-s", "/bin/bash", username); err != nil {
 		return err
 	}
@@ -36,6 +39,11 @@ func setPasswordViaChpasswd(ctx context.Context, username, password string) erro
 	if username == "" || strings.ContainsAny(username, ":\r\n") {
 		return fmt.Errorf("invalid username")
 	}
+	// A panel username is only a label for most roles; never let a password
+	// change reach a system account that happens to share it.
+	if err := AssertHostingAccount(username); err != nil {
+		return err
+	}
 	if strings.ContainsAny(password, "\r\n") {
 		return fmt.Errorf("password must not contain newlines")
 	}
@@ -44,6 +52,9 @@ func setPasswordViaChpasswd(ctx context.Context, username, password string) erro
 }
 
 func DeleteLinuxUser(ctx context.Context, username string) error {
+	if err := AssertHostingAccount(username); err != nil {
+		return err
+	}
 	_, err := RunCommand(ctx, "userdel", "-r", username)
 	return err
 }
@@ -69,6 +80,9 @@ func DeleteLinuxUser(ctx context.Context, username string) error {
 func RenameLinuxUserPreserve(ctx context.Context, oldName, newName string) error {
 	if oldName == "" || newName == "" || oldName == newName {
 		return nil
+	}
+	if err := AssertHostingAccount(oldName); err != nil {
+		return err
 	}
 	// If the old user is gone already, nothing to do.
 	if _, err := RunCommand(ctx, "id", oldName); err != nil {
