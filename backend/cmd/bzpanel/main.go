@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -163,6 +164,8 @@ func main() {
 		err = cmdMailHostSSL(args)
 	case "mail-host", "ensure-mail-host", "mail-hostname-setup":
 		err = cmdMailHost(args)
+	case "stale-ips", "old-ips":
+		err = cmdStaleIPs(args)
 	case "mail-cleanup", "unused-mail-records":
 		err = cmdMailCleanup(args)
 	case "mail-ssl":
@@ -345,6 +348,13 @@ Commands:
                              by live NS, leaves unresolved/third-party untouched,
                              idempotent. Runs automatically after Sync Panel Records.
                              Aliases: reconcile-providers, dns-reconcile.
+  stale-ips [<old-ip>...]    List Cloudflare A records that still point at an old
+                             server of this panel (the addresses it remembers,
+                             plus any you name). A name that has both the old and
+                             the current IP loads only part of the time. Only
+                             lists; --apply removes those old duplicates, after
+                             saving a copy under /root. A name that has only the
+                             old IP is reported, never removed. Alias: old-ips.
   mail-cleanup               List the MX/SPF/DMARC records of subdomains that have
                              no mail (mail off, no mailbox, no forwarder). Older
                              panels wrote these for every subdomain and server
@@ -3428,6 +3438,93 @@ func cmdReconcileProviders() error {
 	// sync jobs would be killed when this CLI exits). Nudge the operator to run
 	// Sync Panel Records / let the auto-reconcile on the server carry it to CF.
 	fmt.Println("ℹ Cloudflare-managed zones: run \"Sync Panel Records\" in WHM (or it auto-runs post-transfer) to push these mail-record fixes to Cloudflare.")
+	return nil
+}
+
+// cmdStaleIPs lists, and with --apply removes, the second A record Cloudflare still
+// has for an old server. See CloudflareService.StaleServerIPRecords.
+func cmdStaleIPs(args []string) error {
+	apply := false
+	var named []string
+	for _, a := range args {
+		if a == "--apply" {
+			apply = true
+			continue
+		}
+		ip := net.ParseIP(a)
+		if ip == nil || ip.To4() == nil {
+			return fmt.Errorf("%q is not an IPv4 address — usage: bzpanel stale-ips [--apply] [<old-ip>...]", a)
+		}
+		named = append(named, ip.String())
+	}
+	cfg := config.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	db, err := database.Connect(cfg)
+	if err != nil {
+		return fmt.Errorf("mongo connect: %w", err)
+	}
+	defer database.Disconnect()
+	encKey, err := crypto.LoadKey(cfg.AppEncryptionKey)
+	if err != nil {
+		return fmt.Errorf("APP_ENCRYPTION_KEY: %w", err)
+	}
+	cfSvc := services.NewCloudflareService(db, encKey)
+	cfSvc.SetAPIBase(cfg.CloudflareAPIBase)
+
+	current, old := services.PanelServerIPs(ctx, db)
+	if current == "" {
+		return fmt.Errorf("this panel's own IP is not recorded yet; start the panel once first")
+	}
+	for _, ip := range named {
+		if ip == current {
+			return fmt.Errorf("%s is this server's current IP", ip)
+		}
+		old[ip] = true
+	}
+	if len(old) == 0 {
+		return fmt.Errorf("no former IP is known; name one: bzpanel stale-ips <old-ip>")
+	}
+	list, zoneErrs, err := cfSvc.StaleServerIPRecords(ctx, old, current)
+	if err != nil {
+		return err
+	}
+	dups := 0
+	for _, r := range list {
+		what := "only this old IP — change it yourself if the site is on this server"
+		if r.Duplicate {
+			dups++
+			what = "old duplicate (the name also has " + current + ")"
+		}
+		fmt.Printf("  %-44s %-16s %s\n", r.Name, r.IP, what)
+	}
+	for _, e := range zoneErrs {
+		fmt.Printf("  ! could not check %v\n", e)
+	}
+	fmt.Printf("\n%d record(s) on an old IP, %d of them duplicates\n", len(list), dups)
+	if dups == 0 {
+		return nil
+	}
+	if !apply {
+		fmt.Println("Nothing was changed. Run again with --apply to remove the old duplicates.")
+		return nil
+	}
+	blob, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	backup := fmt.Sprintf("/root/bzpanel-stale-ips-%d.json", time.Now().Unix())
+	if err := os.WriteFile(backup, blob, 0o600); err != nil {
+		return fmt.Errorf("could not save a copy first, so nothing was removed: %w", err)
+	}
+	removed, err := cfSvc.RemoveDuplicateIPRecords(ctx, list)
+	fmt.Printf("✓ removed %d record(s); copy saved in %s\n", len(removed), backup)
+	if err != nil {
+		return err
+	}
+	if _, err := services.RememberFormerServerIPs(ctx, db, named, "stale-ips"); err != nil {
+		return fmt.Errorf("records removed, but the old IP could not be remembered: %w", err)
+	}
 	return nil
 }
 

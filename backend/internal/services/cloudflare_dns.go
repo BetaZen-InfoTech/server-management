@@ -898,8 +898,10 @@ func (s *CloudflareService) UpdateWebAAAARecordsForServerIPChange(ctx context.Co
 
 // updateWebRecordsForType is the shared implementation for the A and AAAA
 // web-origin sweeps. recordType is "A" or "AAAA"; only records of that type
-// whose content equals oldIP are repointed to newIP. Update-only (never
-// deletes), mail-protected, proxy/TTL/priority preserved, and best-effort per
+// whose content equals oldIP are repointed to newIP. When the same name already
+// has newIP the old record is removed instead: Cloudflare refuses a second
+// identical record, and leaving the old one sends part of the visits to the old
+// server. Mail-protected, proxy/TTL/priority preserved, and best-effort per
 // zone so one zone's list failure doesn't abort the sweep.
 func (s *CloudflareService) updateWebRecordsForType(ctx context.Context, recordType, oldIP, newIP string) (int, error) {
 	oldIP = strings.TrimSpace(oldIP)
@@ -936,12 +938,24 @@ func (s *CloudflareService) updateWebRecordsForType(ctx context.Context, recordT
 		if err != nil {
 			continue // skip this zone; don't abort the whole sweep
 		}
+		hasNew := map[string]bool{}
+		for _, r := range recs {
+			if strings.ToUpper(r.Type) == recordType && strings.TrimSpace(r.Content) == newIP {
+				hasNew[normalizeName(r.Name, z.Domain)] = true
+			}
+		}
 		for _, r := range recs {
 			if strings.ToUpper(r.Type) != recordType || strings.TrimSpace(r.Content) != oldIP {
 				continue
 			}
 			if isMailRecord(r.Type, r.Name, r.Content, "") {
 				continue // PROTECT mail — never move a mail record on a web-IP change
+			}
+			if hasNew[normalizeName(r.Name, z.Domain)] {
+				if err := provider.DeleteRecord(ctx, z.CloudflareZoneID, r.ID); err == nil {
+					updated++
+				}
+				continue
 			}
 			prox := r.Proxied
 			p := cloudflare.RecordParams{

@@ -1171,35 +1171,6 @@ func detectPHPVersion(ctx context.Context, host string, port int, user, pass, do
 	return "8.2"
 }
 
-// detectSourceIP extracts the old server's IP from a DNS zone export. It
-// prefers the APEX (zone-root) A record so a subdomain A that points at a third
-// party (e.g. a `mail.` A on another box) isn't mistaken for the server IP —
-// which would leave the apex A pointing at the source after cutover (BUG-4).
-// Falls back to the first A record only when no apex A exists.
-func detectSourceIP(zoneData, zone string) string {
-	re := regexp.MustCompile(`\s+IN\s+A\s+(\d+\.\d+\.\d+\.\d+)`)
-	z := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zone)), ".")
-	var firstA string
-	for _, line := range strings.Split(zoneData, "\n") {
-		m := re.FindStringSubmatch(line)
-		if len(m) < 2 {
-			continue
-		}
-		if firstA == "" {
-			firstA = m[1]
-		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		owner := strings.ToLower(strings.TrimSuffix(fields[0], "."))
-		if owner == z || owner == "@" {
-			return m[1] // apex A — the real server IP
-		}
-	}
-	return firstA // no apex A found; best-effort fall back to first A
-}
-
 // executeTransfer runs the full migration in a background goroutine.
 func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransferRequest) {
 	ctx := context.Background()
@@ -2079,6 +2050,18 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 		// Older panels wrote MX/SPF/DMARC for every subdomain. Those of subdomains
 		// with no mail on the source are left behind instead of copied.
 		webOnly := s.sourceWebOnlyDomains(ctx, jobID, host, port, user, pass)
+		// Only these addresses are rewritten to the new server's. Anything else in
+		// a zone (a domain or subdomain hosted on another machine) is kept.
+		srcIPs := sourceServerIPs(ctx, host, port, user, pass)
+		srcIPList := make([]string, 0, len(srcIPs))
+		ownIPs := map[string]bool{destIP: true}
+		for ip := range srcIPs {
+			srcIPList = append(srcIPList, ip)
+			ownIPs[ip] = true
+		}
+		sort.Strings(srcIPList)
+		s.addLog(ctx, jobID, "info", fmt.Sprintf("Old server address(es): %s", strings.Join(srcIPList, ", ")), "dns")
+
 		mailHost := strings.TrimSuffix(defaultMailHost, ".")
 		if s.dnsSvc != nil {
 			mailHost = s.dnsSvc.MailHost()
@@ -2097,9 +2080,6 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 				dnsErrors++
 				continue
 			}
-
-			// Detect old server IP from zone data for replacement
-			oldIP := detectSourceIP(zoneData, zone)
 
 			// Delete existing zone if any, then create fresh
 			agent.RunCommand(ctx, "pdnsutil", "delete-zone", zone)
@@ -2139,9 +2119,9 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 
 			// Parse and import records, saving to MongoDB
 			var dnsRecords []interface{}
-			mailShape := panelMailShape{zone: normalizeDomain(zone), mailHost: mailHost, ips: map[string]bool{oldIP: true, destIP: true}}
+			mailShape := panelMailShape{zone: normalizeDomain(zone), mailHost: mailHost, ips: ownIPs}
 			customMX := mailShape.customMXHosts(zoneLineMX(zoneData))
-			mailSkipped := 0
+			mailSkipped, ipMoved := 0, 0
 			for _, line := range strings.Split(zoneData, "\n") {
 				line = strings.TrimSpace(line)
 				if line == "" || strings.HasPrefix(line, ";") {
@@ -2193,27 +2173,12 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 					}
 				}
 
-				// Update IP-dependent records to point to new server IP.
-				// CRITICAL: only rewrite when the value MATCHES the
-				// detected source IP. Earlier code's "if oldIP == ''
-				// rewrite all A records" branch destroyed third-party
-				// A values during migrations where SOA-based source-IP
-				// detection failed (e.g. zone with no apex A or
-				// non-standard SOA). Better to leave a third-party A
-				// untouched than rewrite it to the wrong host.
-				if destIP != "" {
-					if recType == "A" && oldIP != "" && value == oldIP {
-						value = destIP
-					}
-					if recType == "TXT" && strings.Contains(value, "v=spf1") {
-						spfParts := strings.Fields(value)
-						for i, part := range spfParts {
-							if strings.HasPrefix(part, "ip4:") {
-								spfParts[i] = "ip4:" + destIP
-							}
-						}
-						value = strings.Join(spfParts, " ")
-					}
+				// Point records of the old server at the new one. Only the old
+				// server's own addresses are replaced: a name hosted elsewhere
+				// must keep its address, or that site goes down.
+				if moved := moveServerRecord(recType, value, srcIPs, destIP); moved != value {
+					value = moved
+					ipMoved++
 				}
 
 				// Add record to PowerDNS — convert FQDN to relative.
@@ -2297,7 +2262,7 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 			// delete+recreated (the typical re-transfer case).
 			agent.RunCommand(ctx, "pdns_control", "reload")
 
-			s.addLog(ctx, jobID, "info", fmt.Sprintf("DNS zone imported for %s (%d records, IP updated: %s → %s)", zone, len(dnsRecords), oldIP, destIP), "dns")
+			s.addLog(ctx, jobID, "info", fmt.Sprintf("DNS zone imported for %s (%d records, %d moved to %s)", zone, len(dnsRecords), ipMoved, destIP), "dns")
 			if mailSkipped > 0 {
 				s.addLog(ctx, jobID, "info", fmt.Sprintf("%s: %d unused mail record(s) of subdomains without mail were not copied", zone, mailSkipped), "dns")
 			}
@@ -3882,6 +3847,14 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 				fmt.Sprintf("IP sweep %s → %s: %v A-records, %v SPF, %v domains, %v zones, %v Cloudflare web records",
 					host, destIP, sum["a_records"], sum["spf_txt"], sum["domains"], sum["dns_zones"], sum["cloudflare_web_records"]),
 				"transfer")
+			if zoneErrs, ok := sum["powerdns_errors"].([]string); ok && len(zoneErrs) > 0 {
+				s.addLog(ctx, jobID, "warn",
+					fmt.Sprintf("%d DNS record(s) could not be moved to the new IP: %s", len(zoneErrs), strings.Join(zoneErrs, "; ")),
+					"transfer")
+			}
+			if dupErr, ok := sum["cloudflare_duplicates_error"].(string); ok && dupErr != "" {
+				s.addLog(ctx, jobID, "warn", "Old-server duplicates at Cloudflare were not fully checked: "+dupErr, "transfer")
+			}
 			// Surface the Cloudflare outcome explicitly — the most common "CF
 			// still points at the old IP after migrate" cause is a token that
 			// didn't come across (re-enter it on Settings → Cloudflare, then

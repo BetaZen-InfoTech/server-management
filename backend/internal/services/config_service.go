@@ -1899,32 +1899,16 @@ func (s *ConfigService) ReassignServerIP(ctx context.Context, oldIP, newIP strin
 
 	// IPv6 rewrite is a separate (oldIP6 → newIP6) mapping from the IPv4
 	// pair. We never stored the server's IPv6, so we infer the OLD one from
-	// the most common AAAA value across the panel's zones (apex/mail/www of
-	// every hosted domain all point at the server's v6) and detect the NEW
-	// one from this host. A lone user AAAA pointing elsewhere is a minority
-	// value and is left untouched, mirroring how the A sweep only rewrites
-	// records equal to oldIP.
+	// the most common AAAA value among names whose A record is this server,
+	// and detect the NEW one from this host. An AAAA of a name hosted
+	// elsewhere is never taken for ours.
 	var newIP6, oldIP6 string
 	if out, err := agent.RunCommand(ctx, "bash", "-c",
 		`ip -6 addr show scope global 2>/dev/null | awk '/inet6/{print $2}' | cut -d/ -f1 | grep -v '^fe80' | head -n1`); err == nil {
 		newIP6 = strings.TrimSpace(out.Output)
 	}
 	if newIP6 != "" {
-		aggr := bson.A{
-			bson.M{"$match": bson.M{"type": "AAAA"}},
-			bson.M{"$group": bson.M{"_id": "$value", "n": bson.M{"$sum": 1}}},
-			bson.M{"$sort": bson.M{"n": -1}},
-			bson.M{"$limit": 1},
-		}
-		if cur, err := s.db.Collection(database.ColDNSRecords).Aggregate(ctx, aggr); err == nil {
-			var rows []bson.M
-			cur.All(ctx, &rows)
-			if len(rows) > 0 {
-				if v, ok := rows[0]["_id"].(string); ok {
-					oldIP6 = strings.TrimSpace(v)
-				}
-			}
-		}
+		oldIP6 = inferOldServerIPv6(ctx, s.db, oldIP, newIP)
 		if oldIP6 == newIP6 {
 			oldIP6 = "" // nothing to do
 		}
@@ -1934,7 +1918,7 @@ func (s *ConfigService) ReassignServerIP(ctx context.Context, oldIP, newIP strin
 
 	// SPF rewrite is boundary-aware: matches ip4:<oldIP> and ip4:<oldIP>/NN
 	// but NOT ip4:<oldIP>0 (e.g. oldIP 1.2.3.4 must not rewrite 1.2.3.40).
-	spfRe := regexp.MustCompile(`ip4:` + regexp.QuoteMeta(oldIP) + `(/\d{1,3})?\b`)
+	spfRe := spfIPRegexp(oldIP)
 	// Canonical nameservers this panel advertises — the operator-configured list
 	// (Server Settings → Nameservers), defaulting to the built-in pair. Kept in
 	// sync with agent.CreateDNSZone + the transfer DNS step. When ReassignServerIP
@@ -1946,6 +1930,7 @@ func (s *ConfigService) ReassignServerIP(ctx context.Context, oldIP, newIP strin
 	// 1a. PowerDNS: rewrite A and SPF records across every zone. pdnsutil
 	// list-all-zones gives us a newline-delimited zone list; inside each
 	// we list the RRSET and swap matching values in place.
+	var zoneErrs []string
 	if r, err := agent.RunCommand(ctx, "pdnsutil", "list-all-zones"); err == nil && r != nil {
 		for _, zone := range strings.Split(strings.TrimSpace(r.Output), "\n") {
 			zone = strings.TrimSpace(zone)
@@ -1968,48 +1953,20 @@ func (s *ConfigService) ReassignServerIP(ctx context.Context, oldIP, newIP strin
 				agent.RunCommand(ctx, "pdnsutil", "add-record", zone, "@", "NS", "3600", ns)
 			}
 			summary["ns_restamped"] = summary["ns_restamped"].(int) + 1
-			zr, zerr := agent.RunCommand(ctx, "pdnsutil", "list-zone", zone)
-			if zerr != nil || zr == nil {
-				continue
-			}
-			for _, line := range strings.Split(zr.Output, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "$") {
-					continue
-				}
-				fields := strings.Fields(line)
-				if len(fields) < 4 {
-					continue
-				}
-				name, recType, value := fields[0], strings.ToUpper(fields[3]), strings.Join(fields[4:], " ")
-				// Strip trailing dot on name for pdnsutil calls below.
-				trimName := strings.TrimSuffix(name, "."+zone+".")
-				trimName = strings.TrimSuffix(trimName, ".")
-				if trimName == zone || trimName == "" {
-					trimName = "@"
-				}
-				switch recType {
-				case "A":
-					if value == oldIP {
-						agent.RunCommand(ctx, "pdnsutil", "replace-rrset", zone, trimName, "A", "3600", newIP)
-						summary["a_records"] = summary["a_records"].(int) + 1
-					}
-				case "AAAA":
-					if oldIP6 != "" && value == oldIP6 {
-						agent.RunCommand(ctx, "pdnsutil", "replace-rrset", zone, trimName, "AAAA", "3600", newIP6)
-						summary["aaaa_records"] = summary["aaaa_records"].(int) + 1
-					}
-				case "TXT":
-					if strings.Contains(value, "v=spf1") && spfRe.MatchString(value) {
-						newVal := spfRe.ReplaceAllString(value, "ip4:"+newIP+"$1")
-						agent.RunCommand(ctx, "pdnsutil", "replace-rrset", zone, trimName, "TXT", "3600", newVal)
-						summary["spf_txt"] = summary["spf_txt"].(int) + 1
-					}
-				}
+			a, aaaa, spf, swapErr := applyZoneIPSwap(ctx, zone, oldIP, newIP, oldIP6, newIP6)
+			summary["a_records"] = summary["a_records"].(int) + a
+			summary["aaaa_records"] = summary["aaaa_records"].(int) + aaaa
+			summary["spf_txt"] = summary["spf_txt"].(int) + spf
+			if swapErr != nil {
+				zoneErrs = append(zoneErrs, swapErr.Error())
 			}
 			agent.RunCommand(ctx, "pdnsutil", "increase-serial", zone)
 		}
 		agent.RunCommand(ctx, "pdns_control", "reload")
+	}
+
+	if len(zoneErrs) > 0 {
+		summary["powerdns_errors"] = zoneErrs
 	}
 
 	// 1b. MongoDB DNS records: same rewrites so the UI's DNS editor
@@ -2019,6 +1976,9 @@ func (s *ConfigService) ReassignServerIP(ctx context.Context, oldIP, newIP strin
 		bson.M{"$set": bson.M{"value": newIP, "updated_at": time.Now()}})
 	if recRes != nil {
 		summary["db_a_records"] = recRes.ModifiedCount
+	}
+	if n, err := dropDuplicateARows(ctx, s.db, newIP); err == nil {
+		summary["db_a_duplicates_removed"] = n
 	}
 	// AAAA: same rewrite against the inferred old server IPv6.
 	if oldIP6 != "" {
@@ -2134,6 +2094,12 @@ func (s *ConfigService) ReassignServerIP(ctx context.Context, oldIP, newIP strin
 			summary["cloudflare_error"] = err.Error()
 		} else {
 			summary["cloudflare_web_records"] = n
+		}
+		// A name can also still carry the address of an even older server.
+		if n, err := s.cloudflare.RemoveFormerServerDuplicates(ctx); err != nil {
+			summary["cloudflare_duplicates_error"] = err.Error()
+		} else {
+			summary["cloudflare_duplicates_removed"] = n
 		}
 		// IPv6 sibling: repoint Cloudflare AAAA web origins too when we
 		// inferred a v6 pair above (dual-stack servers). No-op otherwise.

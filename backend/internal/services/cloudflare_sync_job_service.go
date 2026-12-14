@@ -317,6 +317,7 @@ func (s *CloudflareSyncJobService) reconcileDomain(ctx context.Context, provider
 		return
 	}
 	mailSkipped := 0
+	currentIP, formerIPs := PanelServerIPs(ctx, s.db)
 
 	type key struct{ typ, name string }
 	localGroups := map[key]map[string]models.DNSRecord{}
@@ -470,8 +471,17 @@ func (s *CloudflareSyncJobService) reconcileDomain(ctx context.Context, provider
 				s.appendEvent(job, "warn", domain, "kept mail record "+cfr.Type+" "+cfr.Name+" (protected)")
 				continue
 			}
-			if !job.ApplyDeletes {
+			// The same name on this server AND on another address: Cloudflare hands
+			// out both, so some visits fail. An address this panel moved away from
+			// is removed even when deletes are off; an unknown one is reported.
+			ip := strings.TrimSpace(cfr.Content)
+			_, alsoHere := lv[currentIP]
+			stale := k.typ == "A" && currentIP != "" && alsoHere && ip != currentIP
+			if !job.ApplyDeletes && !(stale && formerIPs[ip]) {
 				it.Skipped++
+				if stale {
+					s.appendEvent(job, "warn", domain, k.name+" also points to "+ip+" at Cloudflare, which is not in the panel: some visits go there. If that is an old server, remove the record or run: bzpanel stale-ips --apply "+ip)
+				}
 				continue
 			}
 			if err := provider.DeleteRecord(ctx, zoneID, cfr.ID); err != nil {

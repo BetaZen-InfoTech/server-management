@@ -10001,9 +10001,31 @@ const (
 	// The copy rules are tested with real GNU tar. A complete server-to-server
 	// transfer with this version has not been run yet. The copy rules come from
 	// the DESTINATION panel, so the new server must run v3.1.307 or later.
+	// v3.1.308 — sites that did not load, or loaded only part of the time, after a
+	// server move because DNS still had the old server's IP.
+	//   - Transfer: the old server's IP was guessed from each domain's main A
+	//     record. For a domain whose main site is on another machine that moved the
+	//     wrong records: the other machine's names were pointed at the new server
+	//     and the old server's subdomains were left behind. The addresses now come
+	//     from the old server itself; every other address is kept, also in SPF.
+	//   - Reassign IP: for subdomains the PowerDNS change was written under a
+	//     doubled name (new.example.com.example.com), so the real record kept the
+	//     old IP. Fixed, and such doubled records are removed. Other values of the
+	//     same name (a second A record, a Google verification TXT) and the TTL are
+	//     now kept, and failures are written to the transfer log.
+	//   - Cloudflare: a name with both the old and the new IP loads only part of
+	//     the time. The IP sweep and every sync now remove the second record when
+	//     it is an address this panel moved away from; an unknown second address is
+	//     reported in the sync log. Mail hosts are never touched.
+	//   - Former server IPs are carried over in a transfer, so an address from two
+	//     moves ago is still recognised.
+	//   - New: bzpanel stale-ips [--apply] [<old-ip>...] lists (and removes) these
+	//     left-overs at Cloudflare.
+	// stale-ips was run on the live server. A complete server-to-server transfer
+	// with this version has not been run yet; install it on the new server first.
 	Major = 3
 	Minor = 1
-	Patch = 307
+	Patch = 308
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

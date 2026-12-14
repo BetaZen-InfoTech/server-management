@@ -609,6 +609,7 @@ func (s *TransferService) transferPanelRecords(ctx context.Context, jobID string
 	// records in destination's pdns + Mongo + /opt/serverpanel/.env
 	// + panel nginx vhost). Together the two close the IP-rewrite
 	// gap end-to-end. Idempotent — safe to re-run.
+	s.carryServerIPHistory(ctx, jobID, host, port, sshUser, sshPass)
 	if s.configSvc != nil && host != "" && s.serverIP != "" && host != s.serverIP {
 		if sum, err := s.configSvc.ReassignServerIP(ctx, host, s.serverIP); err == nil {
 			s.addLog(ctx, jobID, "info",
