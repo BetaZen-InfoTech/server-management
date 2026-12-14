@@ -45,6 +45,9 @@ func JailUser(ctx context.Context, username string) error {
 	if !jailUsernameRegex.MatchString(username) {
 		return fmt.Errorf("invalid username %q", username)
 	}
+	if err := AssertHostingAccount(username); err != nil {
+		return err
+	}
 
 	// Best effort: make sure jailkit is available. If install fails we still
 	// try the jail calls below so the error surfaces from the real operation.
@@ -86,6 +89,9 @@ func JailUser(ctx context.Context, username string) error {
 func UnjailUser(ctx context.Context, username string) error {
 	if !jailUsernameRegex.MatchString(username) {
 		return fmt.Errorf("invalid username %q", username)
+	}
+	if err := AssertHostingAccount(username); err != nil {
+		return err
 	}
 	if _, err := RunCommand(ctx, "usermod", "-s", "/bin/bash", username); err != nil {
 		return fmt.Errorf("usermod: %w", err)

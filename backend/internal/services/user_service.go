@@ -71,24 +71,30 @@ func deriveUsername(email, name string) string {
 		}
 		return b.String()
 	}
-	if i := strings.IndexByte(email, '@'); i > 0 {
-		if s := slug(email[:i]); s != "" {
-			if len(s) > 32 {
-				s = s[:32]
-			}
-			// Must start with a letter to satisfy panelUsernameRegex.
-			if s[0] >= 'a' && s[0] <= 'z' && len(s) >= 3 {
-				return s
-			}
+	// candidate returns s slugified, if that gives a usable, unreserved name.
+	candidate := func(s string) (string, bool) {
+		s = slug(s)
+		if s == "" {
+			return "", false
 		}
-	}
-	if s := slug(name); s != "" {
 		if len(s) > 32 {
 			s = s[:32]
 		}
-		if len(s) >= 3 && s[0] >= 'a' && s[0] <= 'z' {
+		if len(s) < 3 || s[0] < 'a' || s[0] > 'z' {
+			return "", false
+		}
+		if agent.IsReservedSystemName(s) {
+			return "", false
+		}
+		return s, true
+	}
+	if i := strings.IndexByte(email, '@'); i > 0 {
+		if s, ok := candidate(email[:i]); ok {
 			return s
 		}
+	}
+	if s, ok := candidate(name); ok {
+		return s
 	}
 	return "user"
 }
@@ -107,7 +113,7 @@ func resolveUniqueUsername(ctx context.Context, col *mongo.Collection, base stri
 	for i := 2; i < 50; i++ {
 		candidate := fmt.Sprintf("%s%d", base, i)
 		n, _ := col.CountDocuments(ctx, bson.M{"username": candidate})
-		if n == 0 {
+		if n == 0 && agent.AssertUsernameAssignable(candidate) == nil {
 			return candidate
 		}
 	}
@@ -279,6 +285,7 @@ func (s *UserService) Create(ctx context.Context, username, name, email, passwor
 	//    screen — no filesystem footprint. Optional; auto-derived from
 	//    email or name if blank; validated against a looser regex.
 	username = strings.ToLower(strings.TrimSpace(username))
+	derived := false
 	if needsSystemAccount(backendRole) {
 		if !usernameRegex.MatchString(username) {
 			return nil, errors.New("vendor username must be 3-16 lowercase alphanumeric characters, starting with a letter")
@@ -286,6 +293,7 @@ func (s *UserService) Create(ctx context.Context, username, name, email, passwor
 	} else {
 		if username == "" {
 			username = deriveUsername(email, name)
+			derived = true
 		}
 		if !panelUsernameRegex.MatchString(username) {
 			return nil, errors.New("username must be 3-32 chars, start with a letter, and use only lowercase letters, digits, dot, dash, or underscore")
@@ -297,7 +305,7 @@ func (s *UserService) Create(ctx context.Context, username, name, email, passwor
 	// has a Linux account or not. If the caller supplied a username we
 	// reject on conflict; if we derived one, we suffix-bump until unique.
 	count, _ := col.CountDocuments(ctx, bson.M{"username": username})
-	if count > 0 {
+	if count > 0 || (derived && agent.AssertUsernameAssignable(username) != nil) {
 		// Only auto-bump when the caller left it blank (we filled it).
 		// If they typed a specific username we owe them a clear error.
 		if !needsSystemAccount(backendRole) {
@@ -305,6 +313,13 @@ func (s *UserService) Create(ctx context.Context, username, name, email, passwor
 		} else {
 			return nil, errors.New("username already taken")
 		}
+	}
+
+	// Applies to panel-only roles too: their username is what domain, cron, SSH
+	// key, terminal and password flows later use as the Linux account name.
+	// Runs after the uniqueness step so a taken name still reports as taken.
+	if err := agent.AssertUsernameAssignable(username); err != nil {
+		return nil, err
 	}
 
 	// Email uniqueness is enforced platform-wide: every vendor, every
@@ -534,7 +549,7 @@ func (s *UserService) Suspend(ctx context.Context, id, callerRole, callerTenantH
 	if err := col.FindOne(ctx, bson.M{"_id": objID}).Decode(&user); err != nil {
 		return errors.New("user not found")
 	}
-	if user.Username != "" {
+	if user.Username != "" && agent.AssertHostingAccount(user.Username) == nil {
 		_, _ = agent.RunCommand(ctx, "usermod", "-L", user.Username)
 	}
 	suspendOwnedServices(ctx, user.Username)
@@ -585,7 +600,9 @@ func (s *UserService) Activate(ctx context.Context, id, callerRole, callerTenant
 	// /var/spool/cron/crontabs.bak_<user>.
 	var user models.User
 	if err := col.FindOne(ctx, bson.M{"_id": objID}).Decode(&user); err == nil && user.Username != "" {
-		_, _ = agent.RunCommand(ctx, "usermod", "-U", user.Username)
+		if agent.AssertHostingAccount(user.Username) == nil {
+			_, _ = agent.RunCommand(ctx, "usermod", "-U", user.Username)
+		}
 		// Flip each of the user's domains back to the normal PHP-FPM
 		// vhost. Mirrors the suspend path so there's no drift between
 		// panel state and what nginx actually serves.
@@ -1003,7 +1020,7 @@ func (s *UserService) Trash(ctx context.Context, id, callerUserHex string, calle
 	// or serve traffic while they sit in trash. DeleteLinuxUser would be
 	// irreversible; usermod -L is a reversible lock that Restore can
 	// undo via usermod -U.
-	if user.Username != "" {
+	if user.Username != "" && agent.AssertHostingAccount(user.Username) == nil {
 		_, _ = agent.RunCommand(ctx, "usermod", "-L", user.Username)
 	}
 	suspendOwnedServices(ctx, user.Username)
@@ -1046,7 +1063,9 @@ func (s *UserService) Restore(ctx context.Context, id string) error {
 		return errors.New("user is not in trash")
 	}
 	if user.Username != "" {
-		_, _ = agent.RunCommand(ctx, "usermod", "-U", user.Username)
+		if agent.AssertHostingAccount(user.Username) == nil {
+			_, _ = agent.RunCommand(ctx, "usermod", "-U", user.Username)
+		}
 		// Flip every owned domain back to the live PHP-FPM vhost so
 		// customer-facing traffic resumes as soon as Restore returns.
 		s.unsuspendUserDomains(ctx, user.Username)
@@ -1146,7 +1165,9 @@ func (s *UserService) tearDownUserInfrastructure(ctx context.Context, username s
 	//   b) pkill -KILL -u <user> to flush any remaining processes
 	//      (login shells, cron-spawned processes, pm2-runtime, etc.)
 	suspendOwnedServices(ctx, username)
-	agent.RunCommand(ctx, "pkill", "-KILL", "-u", username)
+	if agent.AssertHostingAccount(username) == nil {
+		agent.RunCommand(ctx, "pkill", "-KILL", "-u", username)
+	}
 
 	// 1. Per-domain teardown.
 	domCol := s.db.Collection(database.ColDomains)
@@ -1333,7 +1354,8 @@ func (s *UserService) tearDownDomain(ctx context.Context, d models.Domain, usern
 // without short-circuiting so one failing service doesn't leave the
 // others running.
 func suspendOwnedServices(ctx context.Context, username string) {
-	if username == "" {
+	// Also clears the account's crontab, so never touch a system account.
+	if agent.AssertHostingAccount(username) != nil {
 		return
 	}
 	// Stop every app systemd unit whose User= equals the target. The
@@ -1620,6 +1642,9 @@ func (s *UserService) SetShellAccess(ctx context.Context, userID, mode, callerRo
 	}
 	if u.Username == "" {
 		return errors.New("user has no linux account")
+	}
+	if err := agent.AssertHostingAccount(u.Username); err != nil {
+		return err
 	}
 	var shell string
 	switch ShellMode(mode) {

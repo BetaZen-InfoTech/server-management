@@ -249,12 +249,15 @@ func NewTerminalWSHandler(jwtSecret string, db *mongo.Database) func(*websocket.
 			// creation), so they're ALSO chroot-jailed; the bash rcfile
 			// is a defense-in-depth layer for accounts where jailkit
 			// couldn't be installed.
-			username := claims.Email
-			for i, ch := range username {
-				if ch == '@' {
-					username = username[:i]
-					break
-				}
+			//
+			// The account comes from the user row, never from the email: the
+			// local part is free text, so root@example.com would get root.
+			bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			username, lerr := services.LookupOwnUsername(bgCtx, db, claims.UserID)
+			if lerr != nil {
+				wsReject(c, wsCloseForbidden, "Error: no linux user is provisioned for your account")
+				return
 			}
 			// Verify the linux user exists before spawning — su fails
 			// with an opaque "Unknown id" otherwise that the browser

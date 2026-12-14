@@ -141,7 +141,8 @@ func (s *CronService) syncSystemCron(ctx context.Context, user string) {
 	}
 }
 
-// GetByID retrieves a single cron job by its ID.
+// GetByID retrieves a single cron job by its ID, if the caller may act as the
+// account it runs under.
 func (s *CronService) GetByID(ctx context.Context, id string) (*models.CronJob, error) {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
@@ -149,6 +150,9 @@ func (s *CronService) GetByID(ctx context.Context, id string) (*models.CronJob, 
 	}
 	var job models.CronJob
 	if err := s.db.Collection(database.ColCronJobs).FindOne(ctx, bson.M{"_id": oid}).Decode(&job); err != nil {
+		return nil, err
+	}
+	if err := assertRunAs(ctx, s.db, job.User); err != nil {
 		return nil, err
 	}
 	return &job, nil
@@ -159,6 +163,9 @@ func (s *CronService) GetByID(ctx context.Context, id string) (*models.CronJob, 
 func (s *CronService) Create(ctx context.Context, req *models.CreateCronRequest) (*models.CronJob, error) {
 	if req.User == "" {
 		req.User = "root"
+	}
+	if err := assertRunAs(ctx, s.db, req.User); err != nil {
+		return nil, err
 	}
 	job := models.CronJob{
 		Domain:      req.Domain,
@@ -214,6 +221,20 @@ func (s *CronService) Update(ctx context.Context, id string, updates map[string]
 		return nil, fmt.Errorf("invalid cron job ID")
 	}
 
+	if _, err := s.GetByID(ctx, id); err != nil {
+		return nil, err
+	}
+	// The body is applied as-is, so it can also move the job to another account.
+	if v, ok := updates["user"]; ok {
+		newUser, isStr := v.(string)
+		if !isStr {
+			return nil, fmt.Errorf("invalid user")
+		}
+		if err := assertRunAs(ctx, s.db, newUser); err != nil {
+			return nil, err
+		}
+	}
+
 	updates["updated_at"] = time.Now()
 	col := s.db.Collection(database.ColCronJobs)
 	_, err = col.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": updates})
@@ -253,12 +274,12 @@ func (s *CronService) Toggle(ctx context.Context, id string) error {
 		return fmt.Errorf("invalid cron job ID")
 	}
 
-	var job models.CronJob
-	col := s.db.Collection(database.ColCronJobs)
-	if err := col.FindOne(ctx, bson.M{"_id": oid}).Decode(&job); err != nil {
+	job, err := s.GetByID(ctx, id)
+	if err != nil {
 		return err
 	}
 
+	col := s.db.Collection(database.ColCronJobs)
 	_, err = col.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{
 		"$set": bson.M{"enabled": !job.Enabled, "updated_at": time.Now()},
 	})

@@ -217,6 +217,11 @@ func (s *AppService) Transfer(ctx context.Context, name string, req *TransferReq
 	if req.TargetUser == "" && req.TargetHost == "" {
 		return nil, fmt.Errorf("target_user or target_host is required")
 	}
+	if req.TargetUser != "" {
+		if err := assertRunAs(ctx, s.db, req.TargetUser); err != nil {
+			return nil, err
+		}
+	}
 
 	// Always take a fresh backup first.
 	bk, err := s.Backup(ctx, name)
