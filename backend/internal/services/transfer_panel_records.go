@@ -2371,6 +2371,11 @@ func (s *TransferService) enrichDomainRegistration(ctx context.Context, jobID, h
 		if v, ok := raw["environment"].(string); ok && v != "" {
 			set["environment"] = v
 		}
+		// Mail flag — copied only when on. A source older than the flag has
+		// nothing to copy; HealDomainMailFlags works those out from the mailboxes.
+		if v, ok := raw["mail"].(bool); ok && v {
+			set["mail"] = true
+		}
 		// Booleans — always copy (false is a valid intentional value).
 		if v, ok := raw["auto_renew"].(bool); ok {
 			set["auto_renew"] = v

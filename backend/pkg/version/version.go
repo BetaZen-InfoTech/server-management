@@ -9947,9 +9947,42 @@ const (
 	// expired-budget path also exercised against a real MongoDB. The systemd
 	// start itself is NOT yet verified on a Linux host. Not live until bzpanel
 	// deploy (needs the frontend build too).
+	//
+	// v3.1.306 — mail after a server transfer, duplicate domains, tenant and
+	// system-account isolation, backup space check, Go security updates.
+	//   - MAIL FLAG: a transfer did not carry Domain.mail, and domains older than
+	//     the flag never had it, so New mailbox / forwarder was refused on
+	//     domains whose mail works. The transfer now copies it, and every start
+	//     (and post-transfer rehydrate) turns it on where there is a mailbox, a
+	//     forwarder, or a zone apex whose MX points here. Never turned off.
+	//   - UNUSED SUBDOMAIN MAIL DNS: v3.1.252–295 wrote MX/SPF/DMARC for every
+	//     subdomain and a transfer copied them all. A transfer now leaves those
+	//     of subdomains without mail behind (panel-generated shape only; if the
+	//     source's mailboxes cannot be read, everything is copied). Cloudflare
+	//     sync no longer pushes them. Existing servers: `bzpanel mail-cleanup`
+	//     lists them, `--apply` removes them from panel + PowerDNS after saving a
+	//     copy. Nothing is removed automatically; Cloudflare is never deleted
+	//     from.
+	//   - Transfer DKIM tables: a substring grep skipped example.com when
+	//     shop.example.com was already listed, leaving its mail unsigned.
+	//   - ADD DOMAIN: a name that already exists answers 409 and says who has it,
+	//     before any folder or nginx file is written (was a raw Mongo E11000
+	//     after the vhost had been replaced).
+	//   - SECURITY: a panel user or migrated row named after a Linux system
+	//     account (root, www-data, …) can no longer run jobs, apps, projects or
+	//     terminals as that account. App detail / start / stop / logs / webhook
+	//     check the owner (any tenant could reach any app by name). The unused
+	//     User Panel /deploy API, which ran tenant build commands as root, is
+	//     gone; /deployments opens Deploy Software.
+	//   - BACKUP: free space is checked before a DR bundle is built.
+	//   - DISK CLEANUP: offers .src/.reclone temp clones and .no-git-<ts> folders.
+	//   - Go modules: fiber, fasthttp, jwt, mongo-driver and others updated for
+	//     known CVEs. Some x/* and excelize advisories need a newer Go and remain.
+	// Not yet exercised on a live server: a full transfer with the new mail
+	// filter, and mail-cleanup --apply against a real PowerDNS.
 	Major = 3
 	Minor = 1
-	Patch = 305
+	Patch = 306
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

@@ -308,6 +308,15 @@ func main() {
 		defer cancel()
 		projectService.RecoverStaleDeploymentsOnBoot(ctx)
 	}()
+	// Domains moved from another server, or older than the mail flag, can have
+	// working mail while the panel thinks mail is off and refuses new mailboxes.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if _, err := dnsService.HealDomainMailFlags(ctx); err != nil {
+			log.Warn().Err(err).Msg("mail flag check failed")
+		}
+	}()
 	// Resume any transfers that were in progress when the backend went down.
 	// Steps are idempotent, so restarting from step 1 is safe.
 	if err := transferService.ResumeRunningTransfers(context.Background()); err != nil {

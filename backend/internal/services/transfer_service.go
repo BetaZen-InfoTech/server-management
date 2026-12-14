@@ -2076,6 +2076,14 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 			}
 		}
 
+		// Older panels wrote MX/SPF/DMARC for every subdomain. Those of subdomains
+		// with no mail on the source are left behind instead of copied.
+		webOnly := s.sourceWebOnlyDomains(ctx, jobID, host, port, user, pass)
+		mailHost := strings.TrimSuffix(defaultMailHost, ".")
+		if s.dnsSvc != nil {
+			mailHost = s.dnsSvc.MailHost()
+		}
+
 		for _, zone := range dnsZones {
 			if isCancelled() {
 				return
@@ -2131,6 +2139,9 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 
 			// Parse and import records, saving to MongoDB
 			var dnsRecords []interface{}
+			mailShape := panelMailShape{zone: normalizeDomain(zone), mailHost: mailHost, ips: map[string]bool{oldIP: true, destIP: true}}
+			customMX := mailShape.customMXHosts(zoneLineMX(zoneData))
+			mailSkipped := 0
 			for _, line := range strings.Split(zoneData, "\n") {
 				line = strings.TrimSpace(line)
 				if line == "" || strings.HasPrefix(line, ";") {
@@ -2240,6 +2251,12 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 					ttlInt = 3600
 				}
 
+				if h, ok := mailShape.match(models.DNSRecord{Type: recType, Name: recName, Value: value}); ok &&
+					h != mailShape.zone && webOnly[h] && !customMX[h] {
+					mailSkipped++
+					continue
+				}
+
 				agent.RunCommand(ctx, "pdnsutil", "add-record", zone, recName, recType, ttl, value)
 
 				// Save record to MongoDB
@@ -2281,6 +2298,9 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 			agent.RunCommand(ctx, "pdns_control", "reload")
 
 			s.addLog(ctx, jobID, "info", fmt.Sprintf("DNS zone imported for %s (%d records, IP updated: %s → %s)", zone, len(dnsRecords), oldIP, destIP), "dns")
+			if mailSkipped > 0 {
+				s.addLog(ctx, jobID, "info", fmt.Sprintf("%s: %d unused mail record(s) of subdomains without mail were not copied", zone, mailSkipped), "dns")
+			}
 		}
 		// Once every zone has been imported, restart pdns to flush both
 		// the response cache AND any stale zone-cache entries from
@@ -3037,9 +3057,9 @@ func (s *TransferService) executeTransfer(jobID string, req *models.CreateTransf
 				s.addLog(ctx, jobID, "info", fmt.Sprintf("DKIM key for %s generated fresh — operator must update DNS DKIM record", domain), "email")
 			}
 			agent.RunCommand(ctx, "chown", "-R", "opendkim:opendkim", keyDir)
-			agent.RunCommand(ctx, "bash", "-c", fmt.Sprintf("grep -q '%s' /etc/opendkim/signing.table || echo '*@%s mail._domainkey.%s' >> /etc/opendkim/signing.table", domain, domain, domain))
-			agent.RunCommand(ctx, "bash", "-c", fmt.Sprintf("grep -q '%s' /etc/opendkim/key.table || echo 'mail._domainkey.%s %s:mail:%s/mail.private' >> /etc/opendkim/key.table", domain, domain, domain, keyDir))
-			agent.RunCommand(ctx, "bash", "-c", fmt.Sprintf("grep -q '%s' /etc/opendkim/trusted.hosts || echo '%s' >> /etc/opendkim/trusted.hosts", domain, domain))
+			agent.RunCommand(ctx, "bash", "-c", fmt.Sprintf("grep -qE '^\\*@%s[[:space:]]' /etc/opendkim/signing.table || echo '*@%s mail._domainkey.%s' >> /etc/opendkim/signing.table", regexp.QuoteMeta(domain), domain, domain))
+			agent.RunCommand(ctx, "bash", "-c", fmt.Sprintf("grep -qE '^mail\\._domainkey\\.%s[[:space:]]' /etc/opendkim/key.table || echo 'mail._domainkey.%s %s:mail:%s/mail.private' >> /etc/opendkim/key.table", regexp.QuoteMeta(domain), domain, domain, keyDir))
+			agent.RunCommand(ctx, "bash", "-c", fmt.Sprintf("grep -qxF '%s' /etc/opendkim/trusted.hosts || echo '%s' >> /etc/opendkim/trusted.hosts", domain, domain))
 
 			// Discover mailbox users from source and fully set them up.
 			// The panel stores mail under /home/<owner>/mail/<domain>/<box>

@@ -3,7 +3,6 @@ package services
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -311,7 +310,7 @@ func (s *CloudflareSyncJobService) reconcileDomain(ctx context.Context, provider
 	// Subdomains without mail: their left-over MX / SPF / DKIM / DMARC rows are
 	// never pushed. On a lookup error the sync stops for this domain rather than
 	// guess — guessing wrong either way adds unwanted records or drops real ones.
-	mailOff, err := s.mailOffSubdomains(ctx, domain)
+	mailOff, err := mailOffSubdomains(ctx, s.db, domain)
 	if err != nil {
 		it.Error = err.Error()
 		s.appendEvent(job, "error", domain, "check which subdomains have mail failed: "+err.Error())
@@ -512,42 +511,6 @@ func mailRecordHost(r models.DNSRecord, zone string) (string, bool) {
 		host = strings.TrimPrefix(host, "mail.")
 	}
 	return host, true
-}
-
-// mailOffSubdomains returns the hosted subdomains of zone that have no mail: mail
-// is off on the domain AND no mailbox or forwarder uses it. Both are required
-// because domains created before the mail flag existed carry no flag, yet may have
-// live mailboxes. The zone's own apex is never included, nor is a name the panel
-// does not host as a domain.
-func (s *CloudflareSyncJobService) mailOffSubdomains(ctx context.Context, zone string) (map[string]bool, error) {
-	off := map[string]bool{}
-	cur, err := s.db.Collection(database.ColDomains).Find(ctx,
-		bson.M{"domain": bson.M{"$regex": "\\." + regexp.QuoteMeta(zone) + "$", "$options": "i"}, "mail": bson.M{"$ne": true}},
-		options.Find().SetProjection(bson.M{"domain": 1}))
-	if err != nil {
-		return nil, err
-	}
-	var rows []models.Domain
-	if err := cur.All(ctx, &rows); err != nil {
-		return nil, err
-	}
-	for _, d := range rows {
-		off[normalizeDomain(d.Domain)] = true
-	}
-	if len(off) == 0 {
-		return off, nil
-	}
-	for col, field := range map[string]string{database.ColMailboxes: "email", database.ColForwarders: "source"} {
-		used, err := s.db.Collection(col).Distinct(ctx, field, bson.M{})
-		if err != nil {
-			return nil, err
-		}
-		for _, v := range used {
-			addr, _ := v.(string)
-			delete(off, normalizeDomain(addr[strings.LastIndex(addr, "@")+1:]))
-		}
-	}
-	return off, nil
 }
 
 // stampLocalRecord records the Cloudflare record id + managed_by classification

@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -113,6 +114,9 @@ func (s *AppService) GetByWebhookID(ctx context.Context, webhookID string) (*mod
 // has webhook credentials regenerates them — both the URL and secret
 // rotate, which is the right behavior for "rotate this leaked secret".
 func (s *AppService) EnableWebhook(ctx context.Context, name string) (string, string, error) {
+	if err := s.assertOwnsApp(ctx, name); err != nil {
+		return "", "", err
+	}
 	id := secureRandomHex(16)
 	secret := secureRandomHex(32)
 	res, err := s.db.Collection(database.ColApps).UpdateOne(ctx,
@@ -136,6 +140,9 @@ func (s *AppService) EnableWebhook(ctx context.Context, name string) (string, st
 // DisableWebhook turns off auto-deploy and clears the credentials so a
 // stolen secret can no longer trigger deploys.
 func (s *AppService) DisableWebhook(ctx context.Context, name string) error {
+	if err := s.assertOwnsApp(ctx, name); err != nil {
+		return err
+	}
 	_, err := s.db.Collection(database.ColApps).UpdateOne(ctx,
 		bson.M{"name": name},
 		bson.M{"$set": bson.M{
@@ -148,12 +155,35 @@ func (s *AppService) DisableWebhook(ctx context.Context, name string) error {
 	return err
 }
 
-func (s *AppService) GetByName(ctx context.Context, name string) (*models.App, error) {
-	col := s.db.Collection(database.ColApps)
+// assertOwnsApp refuses a caller who does not own the named app. An app of
+// another tenant and an app that does not exist give the same error, so names
+// cannot be probed. For the methods that do not go through GetByName.
+func (s *AppService) assertOwnsApp(ctx context.Context, name string) error {
+	_, err := s.ownedApp(ctx, name)
+	return err
+}
+
+func (s *AppService) ownedApp(ctx context.Context, name string) (*models.App, error) {
 	var app models.App
-	if err := col.FindOne(ctx, bson.M{"name": name}).Decode(&app); err != nil {
+	if err := s.db.Collection(database.ColApps).FindOne(ctx, bson.M{"name": name}).Decode(&app); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, fmt.Errorf("app %q not found", name)
+		}
 		return nil, err
 	}
+	if err := assertRunAs(ctx, s.db, app.User); err != nil {
+		return nil, fmt.Errorf("app %q not found", name)
+	}
+	return &app, nil
+}
+
+// GetByName returns an app the caller owns, with its live status.
+func (s *AppService) GetByName(ctx context.Context, name string) (*models.App, error) {
+	found, err := s.ownedApp(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	app := *found
 
 	// Check live status
 	serviceName := "sp-app-" + app.Name
@@ -805,6 +835,9 @@ func (s *AppService) InstallPackages(ctx context.Context, name, customCmd string
 }
 
 func (s *AppService) Action(ctx context.Context, name string, action string) error {
+	if err := s.assertOwnsApp(ctx, name); err != nil {
+		return err
+	}
 	serviceName := "sp-app-" + name
 	if action != "stop" && systemdUnitMissing(serviceName) {
 		return fmt.Errorf("%s is not installed on this server yet (this happens when a migration could not rebuild it) — click Redeploy to build and start it", name)
@@ -856,6 +889,9 @@ func (s *AppService) Delete(ctx context.Context, name string) error {
 }
 
 func (s *AppService) GetLogs(ctx context.Context, name string, lines int) ([]string, error) {
+	if err := s.assertOwnsApp(ctx, name); err != nil {
+		return nil, err
+	}
 	if lines <= 0 {
 		lines = 100
 	}

@@ -333,14 +333,10 @@ func RegisterCPanelRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database
 	dns.Post("/zones/:domain/records/:id/proxy-mode", h.DNS.SetProxyModeRecord)
 	dns.Get("/zones/:domain/export", h.DNS.ExportZone)
 
-	// Deploy
-	cpanel.Get("/deploy", h.Deploy.List)
-	cpanel.Get("/deploy/:id", h.Deploy.Get)
-	cpanel.Post("/deploy", h.Deploy.Create)
-	cpanel.Get("/deploy/:id/logs", h.Deploy.Logs)
-	cpanel.Delete("/deploy/:id", h.Deploy.Delete)
-	cpanel.Post("/deploy/:id/redeploy", h.Deploy.Redeploy)
-	cpanel.Get("/deploy/:id/history", h.Deploy.History)
+	// The legacy single-app /deploy routes are gone on purpose: they ran the
+	// caller's build and start commands as root with no ownership check, so any
+	// tenant could take over the server. Deploy Software (below) replaces them
+	// and runs everything as the tenant's own account.
 
 	// Deploy Software (Projects) — vendor parity with WHM. Tenant scope
 	// is enforced in the project service via CallerScope on every

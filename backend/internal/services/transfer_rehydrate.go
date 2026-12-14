@@ -212,6 +212,15 @@ func (s *TransferService) RunAllRehydrates(ctx context.Context) *AllRehydratesRe
 				out.DNS.Note += "; " + note
 			}
 		}
+		// Runs after the mailboxes have arrived, which is what it decides from.
+		if healed, herr := s.dnsSvc.HealDomainMailFlags(ctx); herr != nil {
+			log.Warn().Err(herr).Msg("rehydrate: mail flags not checked; the next panel start tries again")
+		} else if len(healed) > 0 {
+			if out.DNS == nil {
+				out.DNS = &RehydrateResult{}
+			}
+			out.DNS.Note = strings.TrimPrefix(out.DNS.Note+fmt.Sprintf("; mail flag restored on %d domain(s)", len(healed)), "; ")
+		}
 		// Repoint any legacy per-domain MX (mail.<domain>) onto the shared
 		// Betazen mail host, so a migrated pre-shared-MX box self-heals.
 		// Conservative — never touches a custom external MX.

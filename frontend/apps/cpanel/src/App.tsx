@@ -21,7 +21,6 @@ import WordPressPage from "@/pages/WordPressPage";
 import FilesPage from "@/pages/FilesPage";
 import SshKeysPage from "@/pages/SshKeysPage";
 import CronPage from "@/pages/CronPage";
-import DeployPage from "@/pages/DeployPage";
 import DeploySoftwarePage from "@/pages/DeploySoftwarePage";
 import TerminalPage from "@/pages/TerminalPage";
 import PackagesPage from "@/pages/PackagesPage";
@@ -79,7 +78,7 @@ export default function App() {
         <Route path="/files" element={<FilesPage />} />
         <Route path="/ssh-keys" element={<SshKeysPage />} />
         <Route path="/cron" element={<CronPage />} />
-        <Route path="/deployments" element={<DeployPage />} />
+        <Route path="/deployments" element={<Navigate to="/deploy-software" replace />} />
         <Route path="/deploy-software" element={<DeploySoftwarePage />} />
         <Route path="/terminal" element={<TerminalPage />} />
         <Route path="/packages" element={<PackagesPage />} />

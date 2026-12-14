@@ -26,6 +26,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -162,6 +163,8 @@ func main() {
 		err = cmdMailHostSSL(args)
 	case "mail-host", "ensure-mail-host", "mail-hostname-setup":
 		err = cmdMailHost(args)
+	case "mail-cleanup", "unused-mail-records":
+		err = cmdMailCleanup(args)
 	case "mail-ssl":
 		err = cmdMailSSL(args)
 	case "mail-ssl-sweep":
@@ -342,6 +345,13 @@ Commands:
                              by live NS, leaves unresolved/third-party untouched,
                              idempotent. Runs automatically after Sync Panel Records.
                              Aliases: reconcile-providers, dns-reconcile.
+  mail-cleanup               List the MX/SPF/DMARC records of subdomains that have
+                             no mail (mail off, no mailbox, no forwarder). Older
+                             panels wrote these for every subdomain and server
+                             transfers copied them. Only lists; add --apply to
+                             remove them from the panel and PowerDNS, after saving
+                             a copy under /root. Records you made yourself, DKIM
+                             keys, main domains and Cloudflare are never touched.
   heal-tenants               Repair tenant_id integrity: enforce root.tenant_id
                              == _id for every vendor and re-point any child row
                              (projects/domains/services/databases/apps/wordpress)
@@ -3419,6 +3429,61 @@ func cmdReconcileProviders() error {
 	// Sync Panel Records / let the auto-reconcile on the server carry it to CF.
 	fmt.Println("ℹ Cloudflare-managed zones: run \"Sync Panel Records\" in WHM (or it auto-runs post-transfer) to push these mail-record fixes to Cloudflare.")
 	return nil
+}
+
+// cmdMailCleanup lists, and with --apply removes, the mail records the panel once
+// generated for subdomains that have no mail. Listing is the default because the
+// SPF also covers mail an app sends as @subdomain, which the panel cannot see.
+func cmdMailCleanup(args []string) error {
+	apply := false
+	for _, a := range args {
+		if a != "--apply" {
+			return fmt.Errorf("unknown argument %q — usage: bzpanel mail-cleanup [--apply]", a)
+		}
+		apply = true
+	}
+	cfg := config.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	db, err := database.Connect(cfg)
+	if err != nil {
+		return fmt.Errorf("mongo connect: %w", err)
+	}
+	defer database.Disconnect()
+	dnsSvc := services.NewDNSService(db)
+	cfgSvc := services.NewConfigService(db, cfg.JWTSecret)
+	dnsSvc.SetMailHostnameResolver(func() string { return cfgSvc.GetMailHostname(context.Background()) })
+	dnsSvc.SetServerIPResolver(func() string { return cfg.ServerIP })
+
+	list, err := dnsSvc.UnusedSubdomainMail(ctx)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Println("✓ no unused mail records")
+		return nil
+	}
+	for _, u := range list {
+		fmt.Printf("  %-28s %-4s %-32s %s\n", u.Zone, u.Record.Type, u.Record.Name, u.Record.Value)
+	}
+	fmt.Printf("\n%d unused mail record(s)\n", len(list))
+	if !apply {
+		fmt.Println("Nothing was changed. If an app sends mail as @<one of these names>, turn on mail for")
+		fmt.Println("that subdomain first (Domains → Enable Mail). Then run: bzpanel mail-cleanup --apply")
+		return nil
+	}
+	blob, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	backup := fmt.Sprintf("/root/bzpanel-mail-cleanup-%d.json", time.Now().Unix())
+	if err := os.WriteFile(backup, blob, 0o600); err != nil {
+		return fmt.Errorf("could not save a copy first, so nothing was removed: %w", err)
+	}
+	n, err := dnsSvc.RemoveUnusedMailRecords(ctx, list)
+	fmt.Printf("✓ removed %d record(s); copy saved in %s\n", n, backup)
+	fmt.Println("ℹ Copies already at Cloudflare stay there; delete those in the Cloudflare dashboard.")
+	return err
 }
 
 // cmdHealUnitLimits writes a systemd drop-in raising LimitNOFILE/TasksMax for
