@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -397,7 +398,7 @@ func (s *DiskCleanupService) describe(key string, cands []cleanupCandidate) Clea
 		cat.Note = "The code of a removed project cannot be recovered from the server afterwards."
 	case cleanupTempDirs:
 		cat.Label = "Leftover deploy clone folders (older than 1 day)"
-		cat.Description = "Temporary <folder>.src and <folder>.reclone checkouts a deploy or re-clone leaves behind when it is interrupted. Only folders no app, project or service uses."
+		cat.Description = "Temporary <folder>.src and <folder>.reclone checkouts a deploy or re-clone leaves behind when it is interrupted. Only checkouts that sit next to an app, project or service the panel manages."
 		cat.Note = "These are throwaway git checkouts; the real code is in the project folder itself."
 	case cleanupNoGit:
 		cat.Label = "Replaced project folders kept for recovery (older than 30 days)"
@@ -742,16 +743,16 @@ func noGitTime(name string) (time.Time, bool) {
 	return time.Unix(sec, 0), true
 }
 
-// isTempCloneName matches exactly the transient clone targets the panel
+// tempCloneBase returns <dir> for the transient clone targets the panel
 // creates: "<dir>.src" (project_service / app_service) and "<dir>.reclone"
-// (recloneInPlace), with a non-empty <dir>.
-func isTempCloneName(name string) bool {
+// (recloneInPlace), with a non-empty <dir>. Accepts a name or a full path.
+func tempCloneBase(p string) (string, bool) {
 	for _, suf := range []string{".src", ".reclone"} {
-		if len(name) > len(suf) && strings.HasSuffix(name, suf) {
-			return true
+		if strings.HasSuffix(p, suf) && filepath.Base(p) != suf {
+			return strings.TrimSuffix(p, suf), true
 		}
 	}
-	return false
+	return "", false
 }
 
 // usedByLive reports whether p is a live directory, lies inside one, or
@@ -767,11 +768,17 @@ func usedByLive(p string, live []string) bool {
 }
 
 // scanTempDirs finds <dir>.src / <dir>.reclone clone leftovers last modified
-// before cutoff that no live row uses.
+// before cutoff. <dir> must itself be an app / project / service folder: that is
+// the only place the panel creates them, and the name alone does not prove it —
+// a customer may keep their own "website.src" folder.
 func scanTempDirs(ctx context.Context, homeDir string, cutoff time.Time, live []string) []cleanupCandidate {
 	var out []cleanupCandidate
 	walkTenantDirs(ctx, homeDir, func(name, p string, t *tenantHome) bool {
-		if !isTempCloneName(name) {
+		base, ok := tempCloneBase(p)
+		if !ok {
+			return false
+		}
+		if !slices.Contains(live, base) {
 			return false
 		}
 		if info, err := os.Lstat(p); err == nil && info.IsDir() && info.ModTime().Before(cutoff) && !usedByLive(p, live) {

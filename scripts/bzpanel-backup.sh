@@ -249,8 +249,10 @@ preflight_space() {
   work_probe="$(nearest_existing "$WORK_ROOT")"
   local_probe="$(nearest_existing "$LOCAL_DIR")"
   local work_free local_free work_mnt local_mnt
-  work_free="$(fs_avail_mb "$work_probe")";   work_mnt="$(fs_mount "$work_probe")"
-  local_free="$(fs_avail_mb "$local_probe")"; local_mnt="$(fs_mount "$local_probe")"
+  # `|| true`: under set -e + pipefail a failing df would otherwise end the
+  # whole backup here without a single log line.
+  work_free="$(fs_avail_mb "$work_probe" || true)";   work_mnt="$(fs_mount "$work_probe" || true)"
+  local_free="$(fs_avail_mb "$local_probe" || true)"; local_mnt="$(fs_mount "$local_probe" || true)"
   if [ -z "$work_free" ] || [ -z "$local_free" ]; then
     warn "free-space pre-flight: could not read free space (df) — continuing unchecked"
     return 0

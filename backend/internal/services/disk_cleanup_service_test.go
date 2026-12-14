@@ -705,12 +705,12 @@ func TestDiskCleanup_Busy(t *testing.T) {
 
 func TestDiskCleanup_NameMatchers(t *testing.T) {
 	for _, n := range []string{"app.src", "app.reclone", "a.b.src", "x.reclone"} {
-		if !isTempCloneName(n) {
+		if _, ok := tempCloneBase(n); !ok {
 			t.Errorf("%q should be a temp clone name", n)
 		}
 	}
 	for _, n := range []string{".src", ".reclone", "src", "app.srcx", "app.src.bak", "app.reclone2", "app_src", "reclone"} {
-		if isTempCloneName(n) {
+		if _, ok := tempCloneBase(n); ok {
 			t.Errorf("%q must not be a temp clone name", n)
 		}
 	}
@@ -738,6 +738,7 @@ func TestDiskCleanup_ScanTempDirs(t *testing.T) {
 	}
 	wantSrc := mk("projects/p1.src", old)
 	wantRe := mk("projects/p2.reclone", old)
+	mk("website.src", old)                                               // the customer's own folder: no panel row named "website"
 	mk("projects/young.src", dcNow.Add(-time.Hour))                      // maybe cloning right now
 	liveApp := mk("apps/web.src", old)                                   // a live app is installed here
 	mk("apps/svc.src/inner", old)                                        // live row inside it
@@ -749,7 +750,12 @@ func TestDiskCleanup_ScanTempDirs(t *testing.T) {
 	dcWriteFile(t, filepath.Join(alice, "projects", "file.src"), 5, old) // regular file, not a dir
 	dcWriteFile(t, filepath.Join(home, "Bad.Name", "p.src", "g"), 3, old)
 
-	live := []string{liveApp, filepath.Join(alice, "apps", "svc.src", "inner", "..", "inner")}
+	// Every candidate's base is live, so each exclusion above is proved by its
+	// own rule and not by the "base must be live" one (website.src excepted).
+	live := []string{liveApp, filepath.Join(alice, "apps", "svc.src", "inner")}
+	for _, b := range []string{"projects/p1", "projects/p2", "projects/young", "apps/web", "apps/svc", "projects/evil", "node_modules/x", "a/b/c/d/deep", "projects/file"} {
+		live = append(live, filepath.Join(alice, filepath.FromSlash(b)))
+	}
 	got := scanTempDirs(context.Background(), home, cutoff, live)
 	dcSortedEq(t, got, wantSrc, wantRe)
 	for _, c := range got {
@@ -847,7 +853,9 @@ func TestDiskCleanup_TempAndNoGitCategories(t *testing.T) {
 	}
 
 	// Categories: no-git is caution + opt-in, temp is safe.
-	s.liveDirs = func(context.Context) ([]string, error) { return nil, nil }
+	s.liveDirs = func(context.Context) ([]string, error) {
+		return []string{filepath.Join(p.homeDir, "alice", "projects", "x", "..", "p")}, nil
+	}
 	rep, _ = s.Scan(context.Background())
 	seen := map[string]CleanupCategory{}
 	for _, c := range rep.Categories {
