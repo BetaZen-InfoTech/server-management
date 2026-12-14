@@ -37,6 +37,17 @@ func DeleteFTPAccount(ctx context.Context, username string) error {
 	return nil
 }
 
+// SetFTPHome points a virtual user at another home directory.
+func SetFTPHome(ctx context.Context, username, homeDir string) error {
+	if _, err := RunCommand(ctx, "pure-pw", "usermod", username, "-d", homeDir); err != nil {
+		return fmt.Errorf("failed to change the FTP folder: %w", err)
+	}
+	if _, err := RunCommand(ctx, "pure-pw", "mkdb"); err != nil {
+		return fmt.Errorf("failed to rebuild PureDB: %w", err)
+	}
+	return nil
+}
+
 // UpdateFTPPassword changes the password for a Pure-FTPd virtual user.
 func UpdateFTPPassword(ctx context.Context, username, password string) error {
 	_, err := RunCommandStdin(ctx, password+"\n"+password+"\n",

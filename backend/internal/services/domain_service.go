@@ -375,7 +375,7 @@ func domainExistsError(domain, owner string, ownerVisible bool) error {
 	if !ownerVisible || owner == "" {
 		return fmt.Errorf("%w: %s is already on this server", ErrDomainExists, domain)
 	}
-	return fmt.Errorf("%w: %s is already on this server under account %q. Refresh the Domains list to see it; to move it to another account, delete it there first", ErrDomainExists, domain, owner)
+	return fmt.Errorf("%w: %s is already on this server under account %q. To give it to another account, open it in the Domains list and use Move to account", ErrDomainExists, domain, owner)
 }
 
 // ensureDomainNotTaken must pass BEFORE Create touches the disk: the steps after

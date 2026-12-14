@@ -178,6 +178,24 @@ func (h *DomainHandler) Update(c *fiber.Ctx) error {
 	return response.Success(c, domain)
 }
 
+// Move gives a domain to another account (platform owner only).
+func (h *DomainHandler) Move(c *fiber.Ctx) error {
+	var body struct {
+		User string `json:"user"`
+	}
+	if err := c.BodyParser(&body); err != nil {
+		return response.BadRequest(c, "Invalid request body", nil)
+	}
+	domain, notes, err := h.service.MoveToAccount(c.UserContext(), c.Params("id"), body.User)
+	if errors.Is(err, services.ErrDomainMoveBlocked) {
+		return response.Conflict(c, err.Error())
+	}
+	if err != nil {
+		return response.InternalError(c, err.Error())
+	}
+	return response.Success(c, fiber.Map{"domain": domain, "notes": notes})
+}
+
 func (h *DomainHandler) Delete(c *fiber.Ctx) error {
 	id := c.Params("id")
 	var body struct {

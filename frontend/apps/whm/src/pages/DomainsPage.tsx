@@ -13,7 +13,7 @@ import {
   PauseCircle, PlayCircle, Code, HardDrive, Users, FolderOpen,
   Clock, Rocket, Eye, User, Calendar, FileText, ChevronDown, ChevronUp,
   Activity, CheckCircle2, XCircle, AlertTriangle, Upload, RotateCw, Lock,
-  FolderTree, Save, Cloud, ShieldCheck, Copy, Mail, Image,
+  FolderTree, Save, Cloud, ShieldCheck, Copy, Mail, Image, ArrowRightLeft,
 } from "lucide-react";
 
 // CfNsStatus mirrors the backend services.NameserverStatus returned by
@@ -364,6 +364,11 @@ export default function DomainsPage() {
   // restores the cPanel-default /home/<user>/domains/<domain>/public_html.
   const [showDocRootModal, setShowDocRootModal] = useState(false);
   const [docRootTarget, setDocRootTarget] = useState<Domain | null>(null);
+  // Move a domain to another account (platform owner only).
+  const [moveTarget, setMoveTarget] = useState<Domain | null>(null);
+  const [moveUser, setMoveUser] = useState("");
+  const [moving, setMoving] = useState(false);
+  const [moveNotes, setMoveNotes] = useState<string[] | null>(null);
   const [newDocRoot, setNewDocRoot] = useState("");
   const [savingDocRoot, setSavingDocRoot] = useState(false);
 
@@ -571,9 +576,41 @@ export default function DomainsPage() {
     }
   };
 
+  const openMove = (d: Domain, user = "") => {
+    setMoveTarget(d);
+    setMoveUser(user === d.user ? "" : user);
+    setMoveNotes(null);
+  };
+
+  const handleMove = async () => {
+    if (!moveTarget || !moveUser) return;
+    setMoving(true);
+    try {
+      const res = await api.post(`/domains/${moveTarget.id}/move`, { user: moveUser }, { timeout: 300000 });
+      const notes: string[] = res.data?.data?.notes || [];
+      toast.success(`${moveTarget.domain} is now under ${moveUser}`);
+      if (notes.length > 0) setMoveNotes(notes);
+      else setMoveTarget(null);
+      fetchDomains();
+    } catch (e: any) {
+      toast.error(e?.response?.data?.error?.message || "Failed to move the domain", { duration: 8000 });
+    } finally {
+      setMoving(false);
+    }
+  };
+
   const handleCreate = async () => {
     if (!form.domain || !form.user) {
       toast.error("Domain and user are required");
+      return;
+    }
+    // Already on this server under another account: offer to move it instead of
+    // failing with "already exists".
+    const wanted = form.domain.trim().toLowerCase();
+    const existing = isAdmin ? domains.find((d) => d.domain.toLowerCase() === wanted) : undefined;
+    if (existing && existing.user !== form.user) {
+      setShowAddModal(false);
+      openMove(existing, form.user);
       return;
     }
     setCreating(true);
@@ -1347,6 +1384,15 @@ export default function DomainsPage() {
           >
             <FolderTree size={14} />
           </button>
+          {isAdmin && (
+            <button
+              onClick={() => openMove(d)}
+              title="Move to another account"
+              className="p-1.5 rounded hover:bg-panel-bg text-panel-muted hover:text-blue-400 transition-colors"
+            >
+              <ArrowRightLeft size={14} />
+            </button>
+          )}
           <button
             onClick={() => recheckRow(d)}
             disabled={recheckingId === d.id}
@@ -1730,7 +1776,9 @@ export default function DomainsPage() {
                 />
               )}
               <p className="text-xs text-panel-muted mt-1">
-                {isAdmin ? "Domain will be created under this user's account" : "Domain will be created under your account"}
+                {isAdmin
+                  ? "Any vendor can be picked, also for a subdomain of another vendor's domain"
+                  : "Domain will be created under your account"}
               </p>
             </div>
             <div>
@@ -2068,6 +2116,63 @@ export default function DomainsPage() {
             </Button>
           </div>
         </div>
+      </Modal>
+
+      {/* Move to another account — platform owner only. */}
+      <Modal isOpen={!!moveTarget} title={moveNotes ? "Domain moved" : "Move to another account"} onClose={() => { if (!moving) setMoveTarget(null); }} size="md">
+        {moveTarget && (moveNotes ? (
+          <div className="space-y-4">
+            <p className="text-sm text-panel-text">
+              <span className="font-medium">{moveTarget.domain}</span> is now under <span className="font-medium">{moveUser}</span>.
+            </p>
+            <ul className="list-disc pl-5 space-y-1 text-sm text-panel-muted">
+              {moveNotes.map((n) => <li key={n}>{n}</li>)}
+            </ul>
+            <div className="flex justify-end">
+              <Button onClick={() => setMoveTarget(null)} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition-colors">
+                Done
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <p className="text-sm text-panel-muted">
+              <span className="text-panel-text font-medium">{moveTarget.domain}</span> is under{" "}
+              <span className="text-panel-text font-medium">{moveTarget.user}</span>. Its files, mailboxes, DNS and
+              SSL go with it. {moveTarget.user} loses access, and its FTP passwords for this domain stop working.
+            </p>
+            <div>
+              <label className="block text-sm font-medium text-panel-text mb-1">New account *</label>
+              <SearchableSelect
+                required
+                value={moveUser}
+                onChange={setMoveUser}
+                options={usersList
+                  .filter((u) => u.role === "vendor" && u.username && u.username !== moveTarget.user)
+                  .map((u) => ({ value: u.username, label: u.username, hint: u.name }))}
+                placeholder="Select a vendor…"
+                emptyMessage="No vendors match the filter"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                onClick={() => setMoveTarget(null)}
+                disabled={moving}
+                className="px-4 py-2 bg-panel-surface border border-panel-border rounded-lg text-panel-muted hover:text-panel-text text-sm transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={handleMove}
+                disabled={moving || !moveUser}
+                className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition-colors"
+              >
+                {moving ? <RefreshCw size={14} className="animate-spin" /> : <ArrowRightLeft size={14} />}
+                {moving ? "Moving..." : "Move"}
+              </Button>
+            </div>
+          </div>
+        ))}
       </Modal>
 
       {/* 3.1.83 — Document Root Modal. Operator can override the nginx
@@ -2723,6 +2828,11 @@ export default function DomainsPage() {
                   <button className={btn} onClick={() => act(() => openDocRootEdit(d))}>
                     <FolderTree size={14} /> Document Root
                   </button>
+                  {isAdmin && (
+                    <button className={btn} onClick={() => act(() => openMove(d))}>
+                      <ArrowRightLeft size={14} /> Move to account
+                    </button>
+                  )}
                   <button className={btn} onClick={() => act(() => openPhpSwitch(d))}>
                     <Code size={14} /> Switch PHP
                   </button>

@@ -10023,9 +10023,23 @@ const (
 	//     left-overs at Cloudflare.
 	// stale-ips was run on the live server. A complete server-to-server transfer
 	// with this version has not been run yet; install it on the new server first.
+	// v3.1.309 — the platform owner can move a domain or subdomain to another
+	// account.
+	//   - A new subdomain could already go to any vendor, but one that existed
+	//     under another account could only be deleted and added again. WHM → Domains
+	//     now has "Move to account", and adding a domain that exists under another
+	//     account offers the move instead of failing.
+	//   - Files, PHP user, document root, FTP logins and WordPress entry follow the
+	//     account; DNS, SSL and mailboxes belong to the name and are unchanged. The
+	//     nginx config is edited in place, so proxies, maintenance and hand-made
+	//     changes stay. Any failing step puts everything back.
+	//   - FTP passwords are replaced and open guest links closed, so the old
+	//     account loses access. A folder already at the new account is kept aside.
+	//   - Refused while an app or project service of another account uses the domain.
+	// POST /api/v1/whm/domains/:id/move {"user": "..."}; platform owner only.
 	Major = 3
 	Minor = 1
-	Patch = 308
+	Patch = 309
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

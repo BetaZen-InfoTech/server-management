@@ -149,6 +149,8 @@ func RegisterWHMRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database, h
 		domains.Post("/:id/dmarc-enforce", middleware.RequirePermission("domain.manage"), h.BIMI.EnforceDMARC)
 	}
 	domains.Delete("/:id", middleware.RequirePermission("domain.delete"), h.Domain.Delete)
+	// Between accounts means between tenants, so only the platform owner.
+	domains.Post("/:id/move", middleware.RequireRole("vendor_owner"), h.Domain.Move)
 	domains.Patch("/:id/suspend", middleware.RequirePermission("domain.manage"), h.Domain.Suspend)
 	domains.Patch("/:id/unsuspend", middleware.RequirePermission("domain.manage"), h.Domain.Unsuspend)
 	domains.Patch("/:id/php", middleware.RequirePermission("domain.manage"), h.Domain.SwitchPHP)
