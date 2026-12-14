@@ -702,3 +702,184 @@ func TestDiskCleanup_Busy(t *testing.T) {
 		t.Errorf("DeleteLargeFile err = %v", err)
 	}
 }
+
+func TestDiskCleanup_NameMatchers(t *testing.T) {
+	for _, n := range []string{"app.src", "app.reclone", "a.b.src", "x.reclone"} {
+		if !isTempCloneName(n) {
+			t.Errorf("%q should be a temp clone name", n)
+		}
+	}
+	for _, n := range []string{".src", ".reclone", "src", "app.srcx", "app.src.bak", "app.reclone2", "app_src", "reclone"} {
+		if isTempCloneName(n) {
+			t.Errorf("%q must not be a temp clone name", n)
+		}
+	}
+	if at, ok := noGitTime("proj.no-git-1700000000"); !ok || at.Unix() != 1700000000 {
+		t.Errorf("noGitTime = %v %v", at, ok)
+	}
+	for _, n := range []string{".no-git-1700000000", "p.no-git-", "p.no-git-abc", "p.no-git-12", "p.no-git-1700000000x", "p.nogit-1700000000", "p.deleted-1700000000"} {
+		if _, ok := noGitTime(n); ok {
+			t.Errorf("%q must not match no-git", n)
+		}
+	}
+}
+
+func TestDiskCleanup_ScanTempDirs(t *testing.T) {
+	dcRelaxOwners(t)
+	home := t.TempDir()
+	alice := filepath.Join(home, "alice")
+	cutoff := dcNow.Add(-tempDirMinAge)
+	old := dcNow.Add(-72 * time.Hour)
+	mk := func(rel string, mod time.Time) string {
+		p := filepath.Join(alice, rel)
+		dcWriteFile(t, filepath.Join(p, "f"), 10, mod)
+		_ = os.Chtimes(p, mod, mod)
+		return p
+	}
+	wantSrc := mk("projects/p1.src", old)
+	wantRe := mk("projects/p2.reclone", old)
+	mk("projects/young.src", dcNow.Add(-time.Hour))                      // maybe cloning right now
+	liveApp := mk("apps/web.src", old)                                   // a live app is installed here
+	mk("apps/svc.src/inner", old)                                        // live row inside it
+	mk("projects/.src", old)                                             // hostile: empty base
+	mk("projects/p3.srcx", old)                                          // not a panel name
+	mk("projects/p4.src.deleted-1700000000", old)                        // other category
+	mk("node_modules/x.src", old)                                        // skipped subtree
+	mk("a/b/c/d/deep.src", old)                                          // too deep
+	dcWriteFile(t, filepath.Join(alice, "projects", "file.src"), 5, old) // regular file, not a dir
+	dcWriteFile(t, filepath.Join(home, "Bad.Name", "p.src", "g"), 3, old)
+
+	live := []string{liveApp, filepath.Join(alice, "apps", "svc.src", "inner", "..", "inner")}
+	got := scanTempDirs(context.Background(), home, cutoff, live)
+	dcSortedEq(t, got, wantSrc, wantRe)
+	for _, c := range got {
+		if c.owner != "alice" || c.tenant == nil || !c.isDir || c.bytes != 10 {
+			t.Errorf("candidate = %+v", c)
+		}
+	}
+
+	t.Run("symlinks are not followed", func(t *testing.T) {
+		victim := t.TempDir()
+		dcWriteFile(t, filepath.Join(victim, "keep"), 1, old)
+		if err := os.Symlink(victim, filepath.Join(alice, "projects", "evil.src")); err != nil {
+			t.Skip("symlinks not permitted here: ", err)
+		}
+		if err := os.Symlink(victim, filepath.Join(alice, "projects", "evil.no-git-1600000000")); err != nil {
+			t.Skip(err)
+		}
+		for _, c := range scanTempDirs(context.Background(), home, cutoff, live) {
+			if filepath.Base(c.path) == "evil.src" {
+				t.Errorf("symlink offered: %v", c.path)
+			}
+		}
+		for _, c := range scanNoGit(context.Background(), home, dcNow, live) {
+			if filepath.Base(c.path) == "evil.no-git-1600000000" {
+				t.Errorf("symlink offered: %v", c.path)
+			}
+		}
+		if !dcExists(filepath.Join(victim, "keep")) {
+			t.Error("victim touched")
+		}
+	})
+}
+
+func TestDiskCleanup_ScanNoGit(t *testing.T) {
+	dcRelaxOwners(t)
+	home := t.TempDir()
+	alice := filepath.Join(home, "alice")
+	oldTS := dcNow.Add(-60 * 24 * time.Hour).Unix()
+	recentTS := dcNow.Add(-5 * 24 * time.Hour).Unix()
+	futureTS := dcNow.Add(24 * time.Hour).Unix()
+	want := filepath.Join(alice, "projects", fmt.Sprintf("p.no-git-%d", oldTS))
+	dcWriteFile(t, filepath.Join(want, ".env"), 7, dcNow)
+	dcWriteFile(t, filepath.Join(alice, "projects", fmt.Sprintf("r.no-git-%d", recentTS), "a"), 1, dcNow)
+	dcWriteFile(t, filepath.Join(alice, "projects", fmt.Sprintf("f.no-git-%d", futureTS), "a"), 1, dcNow)
+	dcWriteFile(t, filepath.Join(alice, "projects", fmt.Sprintf("p.deleted-%d", oldTS), "a"), 1, dcNow)
+	dcWriteFile(t, filepath.Join(alice, "projects", "p.no-git-notanumber", "a"), 1, dcNow)
+	dcWriteFile(t, filepath.Join(alice, "projects", fmt.Sprintf(".no-git-%d", oldTS), "a"), 1, dcNow)
+	liveDir := filepath.Join(alice, "apps", fmt.Sprintf("odd.no-git-%d", oldTS))
+	dcWriteFile(t, filepath.Join(liveDir, "a"), 1, dcNow)
+	dcWriteFile(t, filepath.Join(alice, "apps", fmt.Sprintf("host.no-git-%d", oldTS), "sub", "a"), 1, dcNow)
+
+	live := []string{liveDir, filepath.Join(alice, "apps", fmt.Sprintf("host.no-git-%d", oldTS), "sub")}
+	got := scanNoGit(context.Background(), home, dcNow.Add(-noGitGrace), live)
+	dcSortedEq(t, got, want)
+	if got[0].bytes != 7 || got[0].owner != "alice" || !got[0].mod.Equal(time.Unix(oldTS, 0)) {
+		t.Errorf("candidate = %+v", got[0])
+	}
+}
+
+func TestDiskCleanup_TempAndNoGitCategories(t *testing.T) {
+	s, f, p := dcService(t)
+	old := dcNow.Add(-72 * time.Hour)
+	oldTS := dcNow.Add(-60 * 24 * time.Hour).Unix()
+	src := filepath.Join(p.homeDir, "alice", "projects", "p.src")
+	dcWriteFile(t, filepath.Join(src, "f"), 4, old)
+	_ = os.Chtimes(src, old, old)
+	ng := filepath.Join(p.homeDir, "alice", "projects", fmt.Sprintf("p.no-git-%d", oldTS))
+	dcWriteFile(t, filepath.Join(ng, "uploads", "u"), 6, dcNow)
+
+	// Unknown live set: fail closed, nothing offered or deleted.
+	rep, _ := s.Scan(context.Background())
+	for _, c := range rep.Categories {
+		if (c.Key == cleanupTempDirs || c.Key == cleanupNoGit) && c.Count != 0 {
+			t.Errorf("%s offered items without a live-dir list", c.Key)
+		}
+	}
+	res, err := s.Clean(context.Background(), []string{cleanupTempDirs, cleanupNoGit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dcExists(src) || !dcExists(ng) || len(f.calls) != 0 {
+		t.Error("nothing may be deleted when the live set is unknown")
+	}
+	for _, r := range res.Results {
+		if r.Error == "" {
+			t.Errorf("%s should report why it did nothing", r.Key)
+		}
+	}
+
+	// A failing live lookup is the same.
+	s.liveDirs = func(context.Context) ([]string, error) { return nil, errors.New("db down") }
+	_, _ = s.Clean(context.Background(), []string{cleanupTempDirs, cleanupNoGit})
+	if !dcExists(src) || !dcExists(ng) {
+		t.Fatal("deleted despite a failed lookup")
+	}
+
+	// Categories: no-git is caution + opt-in, temp is safe.
+	s.liveDirs = func(context.Context) ([]string, error) { return nil, nil }
+	rep, _ = s.Scan(context.Background())
+	seen := map[string]CleanupCategory{}
+	for _, c := range rep.Categories {
+		seen[c.Key] = c
+	}
+	if c := seen[cleanupNoGit]; c.Risk != "caution" || c.DefaultSelected || c.Count != 1 || c.Bytes != 6 {
+		t.Errorf("no-git category = %+v", c)
+	}
+	if c := seen[cleanupTempDirs]; c.Risk != "safe" || c.Count != 1 || c.Bytes != 4 {
+		t.Errorf("temp category = %+v", c)
+	}
+
+	// Selecting only temp dirs must leave no-git alone; removal runs as alice.
+	run, err := s.Clean(context.Background(), []string{cleanupTempDirs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dcExists(src) || !dcExists(ng) {
+		t.Error("only the temp dir should be gone")
+	}
+	if len(f.calls) != 1 || f.calls[0] != [2]string{"alice", src} {
+		t.Errorf("calls = %v", f.calls)
+	}
+	if run.Results[0].Removed != 1 || run.Results[0].FreedBytes != 4 {
+		t.Errorf("result = %+v", run.Results[0])
+	}
+
+	// A path swapped for a symlink between scan and delete is refused.
+	if _, err := s.Clean(context.Background(), []string{cleanupNoGit}); err != nil {
+		t.Fatal(err)
+	}
+	if dcExists(ng) {
+		t.Error("no-git dir should be gone when explicitly selected")
+	}
+}

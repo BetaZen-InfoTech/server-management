@@ -17,6 +17,11 @@ import (
 	"time"
 
 	"github.com/betazeninfotech/whm-cpanel-management/internal/agent"
+	"github.com/betazeninfotech/whm-cpanel-management/internal/database"
+	"github.com/betazeninfotech/whm-cpanel-management/internal/models"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // Disk Cleanup — the operator-driven sweep that softDeleteDir's comment
@@ -48,6 +53,8 @@ const (
 	cleanupJournal     = "journal"
 	cleanupFileTrash   = "file_trash"
 	cleanupSoftDeleted = "soft_deleted_dirs"
+	cleanupTempDirs    = "deploy_temp_dirs"
+	cleanupNoGit       = "no_git_dirs"
 	cleanupDRIncompl   = "dr_incomplete"
 	cleanupDROld       = "dr_old"
 
@@ -56,6 +63,13 @@ const (
 	fileTrashRetention = 15 * 24 * time.Hour
 	// softDeletedGrace keeps a just-removed project recoverable for a week.
 	softDeletedGrace = 7 * 24 * time.Hour
+	// tempDirMinAge: a <dir>.src / <dir>.reclone clone target is transient (the
+	// clone has a 5-minute timeout inside a 15-minute deploy). Anything younger
+	// than this might be a clone running right now and is never offered.
+	tempDirMinAge = 24 * time.Hour
+	// noGitGrace: <dir>.no-git-<ts> holds the user's own files, kept so they
+	// can be recovered by hand — give them a month before offering it.
+	noGitGrace = 30 * 24 * time.Hour
 	// drIncompleteGrace: a bundle in work/ younger than this may be a backup
 	// that is running right now — never offer it.
 	drIncompleteGrace = 6 * time.Hour
@@ -183,6 +197,10 @@ type cleanupPaths struct {
 	usageDirs   []string
 }
 
+// liveDirsFunc returns every directory a live app / project / service row
+// points at. The temp-dir and no-git categories fail CLOSED without it.
+type liveDirsFunc func(ctx context.Context) ([]string, error)
+
 func defaultCleanupPaths() cleanupPaths {
 	return cleanupPaths{
 		aptArchives: "/var/cache/apt/archives",
@@ -205,6 +223,9 @@ type DiskCleanupService struct {
 	backup *BackupService
 	paths  cleanupPaths
 	now    func() time.Time
+	// liveDirs lists directories in use by app/project/service rows (nil =
+	// unknown, so the deploy-leftover categories offer nothing).
+	liveDirs liveDirsFunc
 
 	// removeAsUser deletes a candidate inside a tenant home with the tenant's
 	// own privileges. Swappable so the scan/clean flow is testable off-box.
@@ -218,9 +239,10 @@ type DiskCleanupService struct {
 	usageGen   int
 }
 
-func NewDiskCleanupService(backup *BackupService) *DiskCleanupService {
+func NewDiskCleanupService(backup *BackupService, db *mongo.Database) *DiskCleanupService {
 	return &DiskCleanupService{
 		backup:       backup,
+		liveDirs:     mongoLiveDirs(db),
 		paths:        defaultCleanupPaths(),
 		now:          time.Now,
 		removeAsUser: removeAsTenant,
@@ -254,7 +276,7 @@ func (s *DiskCleanupService) Scan(ctx context.Context) (*DiskCleanupReport, erro
 }
 
 var cleanupOrder = []string{
-	cleanupSoftDeleted, cleanupFileTrash, cleanupRotatedLogs, cleanupAptCache,
+	cleanupSoftDeleted, cleanupTempDirs, cleanupNoGit, cleanupFileTrash, cleanupRotatedLogs, cleanupAptCache,
 	cleanupDRIncompl, cleanupDROld, cleanupJournal,
 }
 
@@ -291,6 +313,15 @@ func (s *DiskCleanupService) candidates(ctx context.Context, key string) ([]clea
 		return out, nil
 	case cleanupSoftDeleted:
 		return scanSoftDeleted(ctx, s.paths.homeDir, now.Add(-softDeletedGrace)), nil
+	case cleanupTempDirs, cleanupNoGit:
+		live, err := s.liveDirSet(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if key == cleanupTempDirs {
+			return scanTempDirs(ctx, s.paths.homeDir, now.Add(-tempDirMinAge), live), nil
+		}
+		return scanNoGit(ctx, s.paths.homeDir, now.Add(-noGitGrace), live), nil
 	case cleanupDRIncompl, cleanupDROld:
 		if s.backup == nil {
 			return nil, nil
@@ -364,6 +395,15 @@ func (s *DiskCleanupService) describe(key string, cands []cleanupCandidate) Clea
 		cat.Label = "Removed / failed deployments (older than 7 days)"
 		cat.Description = "Project folders the panel renamed to *.deleted-<time> or *.failed-<time> when a project or service was removed or a deploy failed."
 		cat.Note = "The code of a removed project cannot be recovered from the server afterwards."
+	case cleanupTempDirs:
+		cat.Label = "Leftover deploy clone folders (older than 1 day)"
+		cat.Description = "Temporary <folder>.src and <folder>.reclone checkouts a deploy or re-clone leaves behind when it is interrupted. Only folders no app, project or service uses."
+		cat.Note = "These are throwaway git checkouts; the real code is in the project folder itself."
+	case cleanupNoGit:
+		cat.Label = "Replaced project folders kept for recovery (older than 30 days)"
+		cat.Description = "When a project's git data was missing or corrupt the panel re-cloned it and kept the previous folder as <folder>.no-git-<time>. It may hold files uploaded by hand (uploads, .env, local edits) that are NOT in git."
+		cat.Note = "Check each folder for files you still need before cleaning: whatever is not in the repository cannot be recovered afterwards."
+		cat.Risk, cat.DefaultSelected = "caution", false
 	case cleanupDRIncompl:
 		cat.Label = "Incomplete server backups"
 		cat.Description = "Raw bundles left in the backup work folder by a backup run that failed. Not restorable."
@@ -643,23 +683,19 @@ var softDeletedSkip = map[string]bool{
 	"mail": true, "logs": true, "tmp": true,
 }
 
-// scanSoftDeleted finds *.deleted-<ts> / *.failed-<ts> directories up to three
-// levels below each tenant home, renamed before cutoff.
-func scanSoftDeleted(ctx context.Context, homeDir string, cutoff time.Time) []cleanupCandidate {
-	var out []cleanupCandidate
+// walkTenantDirs visits directories up to three levels below each tenant home.
+// visit returns true when it consumed the directory (it is not descended into).
+// Entry types come from the directory itself, so a symlinked directory is never
+// visited or followed.
+func walkTenantDirs(ctx context.Context, homeDir string, visit func(name, path string, t *tenantHome) bool) {
 	var walk func(dir string, t *tenantHome, depth int)
 	walk = func(dir string, t *tenantHome, depth int) {
 		forEachDirEntry(ctx, dir, func(e fs.DirEntry) {
-			// e.Type() comes from the directory entry itself (lstat semantics),
-			// so a symlinked directory is skipped rather than followed.
 			if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
 				return
 			}
 			p := filepath.Join(dir, e.Name())
-			if at, ok := softDeletedTime(e.Name()); ok {
-				if at.Before(cutoff) {
-					out = append(out, cleanupCandidate{path: p, bytes: dirSize(ctx, p), mod: at, isDir: true, tenant: t, owner: t.name})
-				}
+			if visit(e.Name(), p, t) {
 				return
 			}
 			if depth < 3 && !softDeletedSkip[e.Name()] {
@@ -671,7 +707,171 @@ func scanSoftDeleted(ctx context.Context, homeDir string, cutoff time.Time) []cl
 		t := t
 		walk(filepath.Join(homeDir, t.name), &t, 1)
 	}
+}
+
+// scanSoftDeleted finds *.deleted-<ts> / *.failed-<ts> directories up to three
+// levels below each tenant home, renamed before cutoff.
+func scanSoftDeleted(ctx context.Context, homeDir string, cutoff time.Time) []cleanupCandidate {
+	var out []cleanupCandidate
+	walkTenantDirs(ctx, homeDir, func(name, p string, t *tenantHome) bool {
+		at, ok := softDeletedTime(name)
+		if !ok {
+			return false
+		}
+		if at.Before(cutoff) {
+			out = append(out, cleanupCandidate{path: p, bytes: dirSize(ctx, p), mod: at, isDir: true, tenant: t, owner: t.name})
+		}
+		return true
+	})
 	return out
+}
+
+var noGitRe = regexp.MustCompile(`^.+\.no-git-([0-9]{9,11})$`)
+
+// noGitTime extracts when recloneInPlace renamed a folder aside
+// ("<dir>.no-git-<unix>", written by softDeleteDir).
+func noGitTime(name string) (time.Time, bool) {
+	m := noGitRe.FindStringSubmatch(name)
+	if m == nil {
+		return time.Time{}, false
+	}
+	sec, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(sec, 0), true
+}
+
+// isTempCloneName matches exactly the transient clone targets the panel
+// creates: "<dir>.src" (project_service / app_service) and "<dir>.reclone"
+// (recloneInPlace), with a non-empty <dir>.
+func isTempCloneName(name string) bool {
+	for _, suf := range []string{".src", ".reclone"} {
+		if len(name) > len(suf) && strings.HasSuffix(name, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// usedByLive reports whether p is a live directory, lies inside one, or
+// contains one — any of which makes deleting it unsafe.
+func usedByLive(p string, live []string) bool {
+	p = filepath.Clean(p)
+	for _, l := range live {
+		if l == p || strings.HasPrefix(l, p+string(filepath.Separator)) || strings.HasPrefix(p, l+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// scanTempDirs finds <dir>.src / <dir>.reclone clone leftovers last modified
+// before cutoff that no live row uses.
+func scanTempDirs(ctx context.Context, homeDir string, cutoff time.Time, live []string) []cleanupCandidate {
+	var out []cleanupCandidate
+	walkTenantDirs(ctx, homeDir, func(name, p string, t *tenantHome) bool {
+		if !isTempCloneName(name) {
+			return false
+		}
+		if info, err := os.Lstat(p); err == nil && info.IsDir() && info.ModTime().Before(cutoff) && !usedByLive(p, live) {
+			out = append(out, cleanupCandidate{path: p, bytes: dirSize(ctx, p), mod: info.ModTime(), isDir: true, tenant: t, owner: t.name})
+		}
+		return true
+	})
+	return out
+}
+
+// scanNoGit finds <dir>.no-git-<ts> folders renamed before cutoff that no live
+// row uses. They hold user files, hence the separate category and long grace.
+func scanNoGit(ctx context.Context, homeDir string, cutoff time.Time, live []string) []cleanupCandidate {
+	var out []cleanupCandidate
+	walkTenantDirs(ctx, homeDir, func(name, p string, t *tenantHome) bool {
+		at, ok := noGitTime(name)
+		if !ok {
+			return false
+		}
+		if at.Before(cutoff) && !usedByLive(p, live) {
+			out = append(out, cleanupCandidate{path: p, bytes: dirSize(ctx, p), mod: at, isDir: true, tenant: t, owner: t.name})
+		}
+		return true
+	})
+	return out
+}
+
+// liveDirSet returns the cleaned directories in use by live rows. Any failure
+// is an error so the deploy-leftover categories offer nothing rather than guess.
+func (s *DiskCleanupService) liveDirSet(ctx context.Context) ([]string, error) {
+	if s.liveDirs == nil {
+		return nil, fmt.Errorf("cannot tell which folders are in use")
+	}
+	dirs, err := s.liveDirs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cannot tell which folders are in use: %w", err)
+	}
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d = strings.TrimSpace(d); d != "" {
+			out = append(out, filepath.Clean(d))
+		}
+	}
+	return out, nil
+}
+
+// mongoLiveDirs reads every app install dir, project dir and service install
+// dir. Rows of any state count: a failed/removed row's folder may still be
+// referenced by a retry.
+func mongoLiveDirs(db *mongo.Database) liveDirsFunc {
+	if db == nil {
+		return nil
+	}
+	return func(ctx context.Context) ([]string, error) {
+		var out []string
+		collect := func(col string, proj bson.M, each func(cur *mongo.Cursor) error) error {
+			cur, err := db.Collection(col).Find(ctx, bson.M{}, options.Find().SetProjection(proj))
+			if err != nil {
+				return err
+			}
+			defer cur.Close(ctx)
+			for cur.Next(ctx) {
+				if err := each(cur); err != nil {
+					return err
+				}
+			}
+			return cur.Err()
+		}
+		if err := collect(database.ColApps, bson.M{"name": 1, "user": 1, "install_path": 1}, func(cur *mongo.Cursor) error {
+			var a models.App
+			if err := cur.Decode(&a); err != nil {
+				return err
+			}
+			out = append(out, appInstallDir(&a))
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := collect(database.ColProjects, bson.M{"project_dir": 1}, func(cur *mongo.Cursor) error {
+			var p models.Project
+			if err := cur.Decode(&p); err != nil {
+				return err
+			}
+			out = append(out, p.ProjectDir)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := collect(database.ColProjectServices, bson.M{"install_dir": 1}, func(cur *mongo.Cursor) error {
+			var sv models.ProjectService
+			if err := cur.Decode(&sv); err != nil {
+				return err
+			}
+			out = append(out, sv.InstallDir)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 }
 
 // scanLargeFiles lists big, idle regular files in the given roots. These are
