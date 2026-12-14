@@ -27,3 +27,15 @@ BZ_BACKUP_RETENTION_DAYS=0
 # Encryption is ON whenever BACKUP_ENCRYPTION_KEY is set in
 # /opt/serverpanel/.env. Set to 0 to force plaintext bundles (not recommended).
 BZ_BACKUP_ENCRYPT=1
+
+# Free-space pre-flight (runs before anything is built). The script estimates
+# the bundle size from the newest completed bundle (or a du of the sources on
+# the first run) and refuses to start, exiting non-zero and leaving existing
+# backups untouched, unless the work dir + local dir have room for staging +
+# raw bundle + encrypted copy + margin.
+#   BZ_BACKUP_SPACE_CHECK=0        skip the check entirely
+#   BZ_BACKUP_SPACE_MARGIN_MB      extra free MB required on top (default 2048)
+#   BZ_BACKUP_ESTIMATE_MB          force the size estimate in MB (default 0 = auto)
+BZ_BACKUP_SPACE_CHECK=1
+BZ_BACKUP_SPACE_MARGIN_MB=2048
+BZ_BACKUP_ESTIMATE_MB=0

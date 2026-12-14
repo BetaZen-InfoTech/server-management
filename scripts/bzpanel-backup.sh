@@ -40,6 +40,15 @@
 #   BZ_BACKUP_RETENTION_COUNT=7                    # keep newest N (0 = unlimited)
 #   BZ_BACKUP_RETENTION_DAYS=0                     # also delete older than N days (0 = off)
 #   BZ_BACKUP_ENCRYPT=1                            # 0 to disable even when a key is set
+#   BZ_BACKUP_SPACE_CHECK=1                        # 0 to skip the free-space pre-flight
+#   BZ_BACKUP_SPACE_MARGIN_MB=2048                 # extra free MB required on top of the estimate
+#   BZ_BACKUP_ESTIMATE_MB=0                        # force the bundle-size estimate (MB); 0 = auto
+#
+# Free-space pre-flight: before anything is built the script estimates the
+# bundle size (newest completed bundle, i.e. one with a .sha256 sidecar; else a
+# du of the sources) and refuses to start unless the work dir and local dir
+# have room for staging + raw bundle + encrypted copy + margin. On shortage it
+# exits non-zero (die) and leaves every existing backup untouched.
 #
 set -euo pipefail
 
@@ -72,6 +81,13 @@ HOME_TAR_EXCLUDES=(
   --exclude='home/*/migration.tar'
   --exclude='*.tar.gz.enc'
   --exclude='*/.deleted-*'
+)
+# The same junk as du patterns (du --exclude matches base names), for the
+# free-space estimate. Keep in step with HOME_TAR_EXCLUDES above.
+HOME_DU_EXCLUDES=(
+  --exclude='migration.tar'
+  --exclude='*.tar.gz.enc'
+  --exclude='.deleted-*'
 )
 
 DRY_RUN=0
@@ -119,7 +135,7 @@ while [ $# -gt 0 ]; do
     --no-encrypt) ENCRYPT_OVERRIDE=0 ;;
     --keep)       KEEP_OVERRIDE="${2:-}"; shift ;;
     --keep=*)     KEEP_OVERRIDE="${1#*=}" ;;
-    -h|--help)    sed -n '2,40p' "$0"; exit 0 ;;
+    -h|--help)    sed -n '2,52p' "$0"; exit 0 ;;
     *)            die "unknown argument: $1" ;;
   esac
   shift
@@ -147,6 +163,9 @@ FTP_PASS="${BZ_BACKUP_FTP_PASS:-}"
 RETENTION_COUNT="${BZ_BACKUP_RETENTION_COUNT:-7}"
 RETENTION_DAYS="${BZ_BACKUP_RETENTION_DAYS:-0}"
 ENCRYPT="${BZ_BACKUP_ENCRYPT:-1}"
+SPACE_CHECK="${BZ_BACKUP_SPACE_CHECK:-1}"
+SPACE_MARGIN_MB="${BZ_BACKUP_SPACE_MARGIN_MB:-2048}"
+ESTIMATE_OVERRIDE_MB="${BZ_BACKUP_ESTIMATE_MB:-0}"
 [ -n "$KEEP_OVERRIDE" ] && RETENTION_COUNT="$KEEP_OVERRIDE"
 [ "$ENCRYPT_OVERRIDE" = "0" ] && ENCRYPT=0
 
@@ -162,7 +181,107 @@ HOSTNAME_FQDN="$(hostname -f 2>/dev/null || hostname)"
 BUNDLE_BASE="bzpanel-dr-${HOSTNAME_FQDN}-${TS}"
 STAGE="$WORK_ROOT/$BUNDLE_BASE"
 
+# ----------------------------------------------------------------------------
+# free-space pre-flight
+# ----------------------------------------------------------------------------
+# A run needs, at its peak: the staging tree + the raw bundle in WORK_ROOT, and
+# the encrypted copy in LOCAL_DIR (staging is only removed on exit). Each of
+# the three is about the size of the finished bundle, so estimate that once.
+# Runs BEFORE anything is created or built and before retention, so a refusal
+# leaves every existing backup exactly as it was.
+# BEGIN-SPACE-PREFLIGHT
+# nearest_existing PATH — PATH itself or its closest existing ancestor (the
+# dirs may not be created yet, but df needs something that exists).
+nearest_existing() {
+  local p="$1"
+  while [ -n "$p" ] && [ ! -e "$p" ] && [ "$p" != "/" ]; do p="$(dirname "$p")"; done
+  printf '%s' "${p:-/}"
+}
+fs_avail_mb() { df -Pk -- "$1" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {printf "%d", $4/1024}'; }
+fs_mount()    { df -Pk -- "$1" 2>/dev/null | awk 'NR==2 {print $6}'; }
+
+# newest_complete_bundle_mb — size (MB, rounded up) of the newest bundle in
+# LOCAL_DIR that has its .sha256 sidecar. The sidecar is written last, so a
+# bundle without one is a run that died and says nothing about a full size.
+newest_complete_bundle_mb() {
+  local f bytes
+  while IFS= read -r f; do
+    case "$f" in *.sha256|*.manifest.json) continue ;; esac
+    [ -f "${f}.sha256" ] || continue
+    bytes="$(stat -c %s -- "$f" 2>/dev/null || true)"
+    case "$bytes" in ''|*[!0-9]*) continue ;; esac
+    [ "$bytes" -gt 0 ] || continue
+    echo $(( (bytes + 1048575) / 1048576 )); return 0
+  done < <(ls -1t "$LOCAL_DIR"/bzpanel-dr-*.tar.gz* 2>/dev/null)
+  return 1
+}
+
+# du_estimate_mb — upper bound from the sources, using the same excludes as the
+# /home tar. Ignores compression on purpose (errs toward refusing).
+du_estimate_mb() {
+  local kb total=0 d
+  kb="$(du -sk "${HOME_DU_EXCLUDES[@]}" -- /home 2>/dev/null | awk 'NR==1 {print $1}')"
+  case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
+  total=$kb
+  for d in /var/lib/mongodb /var/lib/mysql /var/vmail /var/mail/vhosts /etc/letsencrypt /opt/mail-suite; do
+    [ -e "$d" ] || continue
+    kb="$(du -sk -- "$d" 2>/dev/null | awk 'NR==1 {print $1}')"
+    case "$kb" in ''|*[!0-9]*) continue ;; esac
+    total=$(( total + kb ))
+  done
+  echo $(( (total + 1023) / 1024 ))
+}
+
+# preflight_space — die unless the filesystems hold the whole run.
+preflight_space() {
+  [ "$SPACE_CHECK" = "0" ] && { log "free-space pre-flight disabled (BZ_BACKUP_SPACE_CHECK=0)"; return 0; }
+  local est src margin="$SPACE_MARGIN_MB" work_probe local_probe
+  case "$margin" in ''|*[!0-9]*) margin=2048 ;; esac
+  case "$ESTIMATE_OVERRIDE_MB" in ''|*[!0-9]*) ESTIMATE_OVERRIDE_MB=0 ;; esac
+  if [ "$ESTIMATE_OVERRIDE_MB" -gt 0 ]; then
+    est="$ESTIMATE_OVERRIDE_MB"; src="BZ_BACKUP_ESTIMATE_MB"
+  elif est="$(newest_complete_bundle_mb)"; then
+    src="newest completed bundle"
+  else
+    est="$(du_estimate_mb)"; src="du of sources (no completed bundle yet)"
+  fi
+
+  work_probe="$(nearest_existing "$WORK_ROOT")"
+  local_probe="$(nearest_existing "$LOCAL_DIR")"
+  local work_free local_free work_mnt local_mnt
+  work_free="$(fs_avail_mb "$work_probe")";   work_mnt="$(fs_mount "$work_probe")"
+  local_free="$(fs_avail_mb "$local_probe")"; local_mnt="$(fs_mount "$local_probe")"
+  if [ -z "$work_free" ] || [ -z "$local_free" ]; then
+    warn "free-space pre-flight: could not read free space (df) — continuing unchecked"
+    return 0
+  fi
+
+  # staging + raw bundle always land in WORK_ROOT; the final copy in LOCAL_DIR.
+  # Unencrypted + same filesystem: the final step is a rename, no extra space.
+  local work_need=$(( est * 2 )) local_need="$est" same=0
+  [ -n "$work_mnt" ] && [ "$work_mnt" = "$local_mnt" ] && same=1
+  if [ "$same" = "1" ]; then
+    if [ "$ENCRYPT" = "1" ]; then work_need=$(( est * 3 )); else work_need=$(( est * 2 )); fi
+    local_need=0
+  fi
+  local need=$(( work_need + margin )) same_note=""
+  [ "$same" = "1" ] && [ "$ENCRYPT" = "1" ] && same_note=" + encrypted copy"
+  log "space pre-flight: bundle ~${est} MB (${src}); work ${work_probe} (${work_mnt}) free ${work_free} MB need ${need} MB"
+  if [ "$work_free" -lt "$need" ]; then
+    die "not enough free space for the backup: ${work_probe} has ${work_free} MB free, needs ${need} MB (staging + raw bundle${same_note}, incl. ${margin} MB margin; estimate ${est} MB from ${src}). Existing backups untouched. Free space, or set BZ_BACKUP_ESTIMATE_MB / BZ_BACKUP_SPACE_MARGIN_MB / BZ_BACKUP_SPACE_CHECK=0 in ${CONF_FILE}."
+  fi
+  if [ "$same" != "1" ]; then
+    need=$(( local_need + margin ))
+    log "space pre-flight: local ${local_probe} (${local_mnt}) free ${local_free} MB need ${need} MB"
+    if [ "$local_free" -lt "$need" ]; then
+      die "not enough free space for the backup: ${local_probe} has ${local_free} MB free, needs ${need} MB (final bundle, incl. ${margin} MB margin; estimate ${est} MB from ${src}). Existing backups untouched. Free space, or set BZ_BACKUP_ESTIMATE_MB / BZ_BACKUP_SPACE_MARGIN_MB / BZ_BACKUP_SPACE_CHECK=0 in ${CONF_FILE}."
+    fi
+  fi
+}
+# END-SPACE-PREFLIGHT
+
 log "=== Betazen DR backup start === host=$HOSTNAME_FQDN ip=${SERVER_IP:-unknown} encrypt=$ENCRYPT dry_run=$DRY_RUN"
+preflight_space
 mkdir -p "$STAGE" "$LOCAL_DIR"
 # Clean up BOTH the staging dir and any raw bundle left in WORK_ROOT. Previously
 # cleanup only removed $STAGE, so when a later step failed (e.g. encryption or
