@@ -9920,9 +9920,36 @@ const (
 	// DiskCleanupPage + sidebar entry. internal/services + agent + handlers
 	// tests, GOOS=linux all-4-binaries, go vet, whm tsc green. Not live until
 	// bzpanel deploy (needs the frontend build too).
+	//
+	// v3.1.305 — FIX: "Unit sp-proj-… not found" when a project was migrated
+	// while it was being deployed. The unit file is never copied by a migration
+	// and the source's in-flight status was: the new server showed "Deploying…
+	// 40%" forever and Run answered with a raw systemctl error.
+	//   - Start / Restart / Run (service and project level) on a service with no
+	//     unit on this server queue a full deploy instead of failing; the API
+	//     answers data.deploy_queued=true + a message. Stop records "stopped".
+	//     Rolling restart deploys such services afterwards instead of aborting.
+	//   - Migration: in-flight service / deployment rows are closed on copy and
+	//     named in the transfer log; re-running no longer duplicates history.
+	//     Recovery takes the project's deploy lock, runs in sl_no order, checks
+	//     the port before reporting "running", keeps needs_env_vars services
+	//     stopped, and records a "migration" deployment with the failure reason.
+	//     It also built static frontends inside dist/ (not copied, so every SPA
+	//     failed) and used a second framework list that lost pinned runtimes.
+	//   - Boot: deploys interrupted by a panel restart are closed (the queue is
+	//     in memory), which also clears rows already stuck by this bug.
+	//   - A deploy that exceeded its 15 min budget could not save its failure
+	//     and stayed "Deploying…"; progress is now saved on its own context.
+	//     Install/build no longer die at RunCommand's 5 min cap.
+	//   - Abandoned .git/*.lock files (>15 min) are removed before a sync.
+	//   - Apps: Redeploy installs a missing sp-app-* unit; Start/Restart say so.
+	// project_unit_recovery.go + tests; boot sweep, Run, Restart all and the
+	// expired-budget path also exercised against a real MongoDB. The systemd
+	// start itself is NOT yet verified on a Linux host. Not live until bzpanel
+	// deploy (needs the frontend build too).
 	Major = 3
 	Minor = 1
-	Patch = 304
+	Patch = 305
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

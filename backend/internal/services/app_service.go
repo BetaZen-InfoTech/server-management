@@ -706,9 +706,18 @@ func (s *AppService) Redeploy(ctx context.Context, name string) (*models.App, er
 	// app that was broken by an upload+overwrite.
 	chownRecursive(ctx, appDir, app.User)
 
-	// Restart service
+	// Restart service — or install its unit when this server has none, which is
+	// the normal state after a migration whose rebuild of this app failed.
+	// Restarting a missing unit fails, and the app was still reported running.
+	// (v3.1.305)
 	serviceName := "sp-app-" + app.Name
-	agent.ServiceAction(ctx, serviceName, "restart")
+	if app.AppType != "static" && systemdUnitMissing(serviceName) {
+		if err := installAppUnit(ctx, app, workDir, runtimeBinDir); err != nil {
+			return nil, fmt.Errorf("install service unit: %w", err)
+		}
+	} else {
+		agent.ServiceAction(ctx, serviceName, "restart")
+	}
 
 	now := time.Now()
 	col := s.db.Collection(database.ColApps)
@@ -722,6 +731,30 @@ func (s *AppService) Redeploy(ctx context.Context, name string) (*models.App, er
 		return nil, err
 	}
 	return &updated, nil
+}
+
+// installAppUnit writes and starts an app's unit from its stored config, the
+// way Deploy does. For node apps ecosystem.config.js must already be in place.
+func installAppUnit(ctx context.Context, app *models.App, workDir, runtimeBinDir string) error {
+	startCmd := renderStartCmd(app.StartCmd, app.Port)
+	if strings.TrimSpace(startCmd) == "" {
+		return fmt.Errorf("app has no start command configured")
+	}
+	env := map[string]string{}
+	for k, v := range app.EnvVars {
+		env[k] = v
+	}
+	if _, ok := env["PORT"]; !ok && app.Port > 0 {
+		env["PORT"] = fmt.Sprintf("%d", app.Port)
+	}
+	if runtimeBinDir != "" {
+		env["PATH"] = runtimeBinDir + ":/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"
+	}
+	if app.AppType == "node" {
+		startCmd = "pm2-runtime start ecosystem.config.js"
+		env["PM2_HOME"] = filepath.Join(workDir, ".pm2")
+	}
+	return agent.CreateSystemdService(ctx, app.Name, app.User, workDir, startCmd, env)
 }
 
 // InstallPackagesResult is returned by InstallPackages so the handler can
@@ -770,6 +803,9 @@ func (s *AppService) InstallPackages(ctx context.Context, name, customCmd string
 
 func (s *AppService) Action(ctx context.Context, name string, action string) error {
 	serviceName := "sp-app-" + name
+	if action != "stop" && systemdUnitMissing(serviceName) {
+		return fmt.Errorf("%s is not installed on this server yet (this happens when a migration could not rebuild it) — click Redeploy to build and start it", name)
+	}
 	if err := agent.ServiceAction(ctx, serviceName, action); err != nil {
 		return fmt.Errorf("failed to %s app: %w", action, err)
 	}

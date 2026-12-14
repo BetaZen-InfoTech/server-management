@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2028,7 +2029,9 @@ func (s *TransferService) tryStartSyncedProjects(ctx context.Context, jobID stri
 		users = append(users, u)
 	}
 	col := s.db.Collection(database.ColProjectServices)
-	cursor, err := col.Find(ctx, bson.M{"user": bson.M{"$in": users}})
+	// Same order as "Deploy all", so shared services come up before dependants.
+	cursor, err := col.Find(ctx, bson.M{"user": bson.M{"$in": users}},
+		options.Find().SetSort(append(bson.D{{Key: "project_id", Value: 1}}, serviceOrderSort...)))
 	if err != nil {
 		return 0
 	}
@@ -2048,20 +2051,56 @@ func (s *TransferService) tryStartSyncedProjects(ctx context.Context, jobID stri
 		if svc.Status == "stopped" {
 			continue
 		}
-		if err := s.recoverProjectService(ctx, jobID, svc); err != nil {
+		status, err := s.recoverProjectServiceTracked(ctx, jobID, svc)
+		col.UpdateOne(ctx, bson.M{"_id": svc.ID},
+			bson.M{"$set": bson.M{"status": status, "updated_at": time.Now()}})
+		switch {
+		case err != nil:
 			s.addLog(ctx, jobID, "warn",
 				fmt.Sprintf("Project service %q recovery failed: %s", svc.Name, err.Error()), "projects")
-			col.UpdateOne(ctx, bson.M{"_id": svc.ID},
-				bson.M{"$set": bson.M{"status": "failed", "updated_at": time.Now()}})
-			continue
+		case status == "needs_env_vars":
+			s.addLog(ctx, jobID, "warn",
+				fmt.Sprintf("Project service %q installed but not started — it still has env vars to fill in", svc.Name), "projects")
+		default:
+			running++
+			s.addLog(ctx, jobID, "info",
+				fmt.Sprintf("Project service %q recovered and running", svc.Name), "projects")
 		}
-		col.UpdateOne(ctx, bson.M{"_id": svc.ID},
-			bson.M{"$set": bson.M{"status": "running", "updated_at": time.Now()}})
-		running++
-		s.addLog(ctx, jobID, "info",
-			fmt.Sprintf("Project service %q recovered and running", svc.Name), "projects")
 	}
 	return running
+}
+
+// recoverProjectServiceTracked runs recoverProjectService the way a normal
+// deploy runs: under the project's deploy lock (a webhook or an operator click
+// on this panel must not build in the same node_modules at the same time), with
+// the row showing "deploying", and with the outcome kept as a deployment record
+// so the operator can read in Deploy Software why a service did not come up.
+// Returns the service status to store. (v3.1.305)
+func (s *TransferService) recoverProjectServiceTracked(ctx context.Context, jobID string, svc *models.ProjectService) (string, error) {
+	if s.projectSvc != nil {
+		mu := s.projectSvc.projDeployMutex(svc.ProjectID.Hex())
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	s.db.Collection(database.ColProjectServices).UpdateOne(ctx, bson.M{"_id": svc.ID},
+		bson.M{"$set": bson.M{"status": "deploying", "updated_at": time.Now()}})
+
+	started := time.Now()
+	err := s.recoverProjectService(ctx, jobID, svc)
+	finished := time.Now()
+	dep := models.ProjectDeployment{
+		ProjectID: svc.ProjectID, ServiceID: svc.ID, CommitSHA: svc.LastCommitSHA,
+		Trigger: "migration", Status: "success", Progress: 100,
+		StartedAt: started, FinishedAt: &finished,
+	}
+	status := "running"
+	if err != nil {
+		status, dep.Status, dep.Progress, dep.ErrorMsg = "failed", "error", 0, stripANSI(err.Error())
+	} else if svc.Status == "needs_env_vars" {
+		status = "needs_env_vars"
+	}
+	s.db.Collection(database.ColProjectDeployments).InsertOne(ctx, dep)
+	return status, err
 }
 
 // recoverProjectService rebuilds an imported project service's runtime:
@@ -2071,41 +2110,30 @@ func (s *TransferService) tryStartSyncedProjects(ctx context.Context, jobID stri
 // recovery path. Skips deps/build when the operator has flagged
 // MissingEnvKeys (the service won't start without them anyway).
 func (s *TransferService) recoverProjectService(ctx context.Context, jobID string, svc *models.ProjectService) error {
-	// BuildDir is install_dir + git_subpath (the actual app root, where
-	// package.json lives for monorepo projects); fall back to install_dir
-	// when no subpath is configured. Without using BuildDir, npm install
-	// + npm run build + npm start all run in the parent clone where
-	// there's no package.json — install no-ops, build silently fails,
-	// start exits, and the systemd unit either never gets written (if an
-	// earlier step errors) or starts in the wrong cwd and crashloops.
-	workDir := svc.BuildDir
-	if workDir == "" {
-		workDir = svc.InstallDir
+	// Run where a normal deploy runs (the dir holding package.json). build_dir
+	// is not that for static frontends: it is the build OUTPUT (…/dist), which
+	// the file transfer leaves out, so every migrated SPA failed here.
+	var proj *models.Project
+	var p models.Project
+	if err := s.db.Collection(database.ColProjects).FindOne(ctx, bson.M{"_id": svc.ProjectID}).Decode(&p); err == nil {
+		proj = &p
 	}
+	workDir := projectServiceWorkDir(svc, proj)
 	if workDir == "" {
 		return fmt.Errorf("install_dir/build_dir empty — nothing to start")
 	}
+	if _, err := os.Stat(workDir); err != nil {
+		return fmt.Errorf("source directory %s is not on this server — click Deploy all to fetch it from Git", workDir)
+	}
 	chownRecursive(ctx, workDir, svc.User)
 
-	// Map project-service runtime ("node"/"python"/"go"/"ruby") onto the
-	// app_type values resolveRuntimeBinDir expects. The framework field
-	// alone isn't reliable (operator might pick "nextjs" without
-	// runtime_version), so we infer from the framework name.
-	runtimeKey := frameworkToRuntimeKey(svc.Framework)
+	// Same runtime lookup a deploy uses. A separate framework list here did not
+	// know every preset, so those services lost their pinned version on migration.
+	runtimeKey := resolveServiceAppType(svc.Framework, svc.Role)
 	// Lazy-install the runtime version if Transfer Software missed it.
 	// Idempotent — no-ops when the version is already present.
 	ensureRuntimeForApp(ctx, runtimeKey, svc.RuntimeVersion)
 	runtimeBinDir := resolveRuntimeBinDir(runtimeKey, svc.RuntimeVersion)
-	runtimeEnv := map[string]string{}
-	for k, v := range svc.EnvVars {
-		runtimeEnv[k] = v
-	}
-	if svc.Port > 0 {
-		runtimeEnv["PORT"] = fmt.Sprintf("%d", svc.Port)
-	}
-	if runtimeBinDir != "" {
-		runtimeEnv["PATH"] = runtimeBinDir + ":/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"
-	}
 
 	if strings.TrimSpace(svc.InstallCmd) != "" {
 		if err := runBuildAsUser(ctx, svc.User, workDir, svc.InstallCmd, runtimeBinDir); err != nil {
@@ -2118,12 +2146,18 @@ func (s *TransferService) recoverProjectService(ctx context.Context, jobID strin
 		}
 	}
 
-	startCmd := svc.StartCmd
-	if strings.TrimSpace(startCmd) == "" {
+	// Only backends run as a process. Static sites are served by nginx; their
+	// vhost is rebuilt by ReconcileAllProjectVhosts at the end of the transfer.
+	if svc.Role != "backend" || strings.TrimSpace(svc.StartCmd) == "" {
 		return nil
 	}
-	if err := agent.CreateSystemdUnit(ctx, svc.SystemdUnit, svc.User, workDir, startCmd, runtimeEnv); err != nil {
+	if err := installProjectServiceUnit(ctx, svc, workDir, runtimeBinDir); err != nil {
 		return fmt.Errorf("systemd unit: %w", err)
+	}
+	awaitingEnv := svc.Status == "needs_env_vars"
+	if awaitingEnv {
+		// Same as a fresh deploy: unit installed, not left crash-looping.
+		agent.RunCommand(ctx, "systemctl", "stop", svc.SystemdUnit)
 	}
 	// Rebuild the nginx vhost using the multi-domain spec builder so
 	// alias_domains (copied by syncProjectServices but previously
@@ -2170,6 +2204,20 @@ func (s *TransferService) recoverProjectService(ctx context.Context, jobID strin
 					svc.PrimaryDomain, len(spec.Aliases), err),
 				"panel-records")
 		}
+	}
+	// "systemctl restart" succeeds even when the app dies a second later, so
+	// look for the port before calling the service running. The unit is left in
+	// place: a dependency that arrives later in the migration may fix it.
+	if !awaitingEnv && svc.Port > 0 && detectListeningPort(ctx, svc.SystemdUnit, 20*time.Second, svc.Port) == 0 {
+		msg := fmt.Sprintf("started, but port :%d never opened", svc.Port)
+		journal := tailJournal(ctx, svc.SystemdUnit, 30)
+		if hint := diagnoseStartCrash(journal); hint != "" {
+			msg += "\n\n" + hint
+		}
+		if journal != "" {
+			msg += "\n\nLast journal output:\n" + journal
+		}
+		return errors.New(msg)
 	}
 	return nil
 }
@@ -3456,23 +3504,6 @@ func ensureRuntimeForApp(ctx context.Context, appType, version string) {
 	}
 }
 
-// frameworkToRuntimeKey maps a Deploy-Software framework name onto the
-// runtime key resolveRuntimeBinDir expects. Falls back to the framework
-// name verbatim so unknown ones still resolve via the default lookup.
-func frameworkToRuntimeKey(framework string) string {
-	switch strings.ToLower(framework) {
-	case "nextjs", "nestjs", "express", "node", "nodejs", "nest", "fastify":
-		return "nodejs"
-	case "go-vanilla", "go-fiber", "go-gin", "go-chi", "go-echo", "go":
-		return "go"
-	case "python-flask", "python-django", "python-fastapi", "python":
-		return "python"
-	case "ruby", "ruby-sinatra", "ruby-rails":
-		return "ruby"
-	}
-	return framework
-}
-
 // syncProjectsForTransfer copies the source's `projects` rows for the
 // picked linux users into the destination, and returns a
 // `srcProjectID(hex) → dstProjectID(ObjectID)` map so the dependent
@@ -3653,6 +3684,7 @@ func (s *TransferService) syncProjectServices(ctx context.Context, jobID, host s
 	}
 	col := s.db.Collection(database.ColProjectServices)
 	inserted := 0
+	var midDeploy []string
 	for _, raw := range docs {
 		doc := s.normaliseDoc(raw, idMap)
 		// Translate project_id through projIDMap. The normaliseDoc loop
@@ -3668,6 +3700,12 @@ func (s *TransferService) syncProjectServices(ctx context.Context, jobID, host s
 		name, _ := doc["name"].(string)
 		if name == "" {
 			continue
+		}
+		// A deploy running on the source lives in the SOURCE panel's memory.
+		// Copying its "deploying"/"pending" status would leave this row waiting
+		// for a worker that does not exist here. (v3.1.305)
+		if closeMigratedServiceStatus(doc) {
+			midDeploy = append(midDeploy, name)
 		}
 		var existing bson.M
 		err := col.FindOne(ctx, bson.M{"project_id": newProj, "name": name}).Decode(&existing)
@@ -3689,6 +3727,11 @@ func (s *TransferService) syncProjectServices(ctx context.Context, jobID, host s
 			continue
 		}
 		inserted++
+	}
+	if len(midDeploy) > 0 {
+		s.addLog(ctx, jobID, "warn",
+			fmt.Sprintf("%d project service(s) were being deployed on the source during this migration: %s. They are rebuilt here from the copied source; run Pull + Deploy all afterwards to be sure they are on the latest commit.",
+				len(midDeploy), strings.Join(midDeploy, ", ")), "projects")
 	}
 	return inserted
 }
@@ -3811,6 +3854,12 @@ func (s *TransferService) syncProjectDeployments(ctx context.Context, jobID, hos
 			continue
 		}
 		doc["project_id"] = newProj
+		closeMigratedDeployment(doc, time.Now())
+		// Re-running a transfer must not duplicate the history. The row gets a
+		// fresh _id below, so match on what identifies a deploy instead.
+		if n, cErr := col.CountDocuments(ctx, bson.M{"project_id": newProj, "service_id": doc["service_id"], "started_at": doc["started_at"]}); cErr == nil && n > 0 {
+			continue
+		}
 		doc["_id"] = primitive.NewObjectID()
 		if _, err := col.InsertOne(ctx, doc); err != nil {
 			continue

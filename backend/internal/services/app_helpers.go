@@ -325,7 +325,10 @@ func runBuildAsUser(ctx context.Context, user, appDir, buildCmd, runtimeBinDir s
 	// installs (e.g. `npm install --production` in install_cmd) still win
 	// because npm CLI flags override config env vars.
 	script := fmt.Sprintf("export PATH=%s/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:$PATH; export HOME=/home/%s; export GOCACHE=/home/%s/.cache/go-build; export GOMODCACHE=/home/%s/go/pkg/mod; export NPM_CONFIG_PRODUCTION=false; cd %q && %s", pathPrefix, user, user, user, appDir, buildCmd)
-	res, err := agent.RunCommand(ctx, "sudo", "-u", user, "-H", "bash", "-lc", script)
+	// RunLongCommand: RunCommand's 5-minute cap killed the first npm install /
+	// build of a large monorepo on a fresh server (empty npm cache), well inside
+	// the deploy's own 15-minute budget.
+	res, err := agent.RunLongCommand(ctx, "sudo", "-u", user, "-H", "bash", "-lc", script)
 	if err != nil {
 		// Surface BOTH stdout AND stderr — many tools (Go, npm) write
 		// the actual diagnostic to stdout while the OS-level error

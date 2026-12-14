@@ -155,14 +155,10 @@ func TestDetectNestJS_FromPackageJSON(t *testing.T) {
 	}
 }
 
-// TestNestJSRuntimeAndAppType — migration recovery resolves the runtime via
-// frameworkToRuntimeKey, and vhost/port logic via resolveServiceAppType. Both
-// must place nestjs in the Node bucket so a transferred NestJS service starts
+// TestNestJSRuntimeAndAppType — deploys, migration recovery and vhost/port logic
+// all resolve the runtime via resolveServiceAppType. It must place nestjs in the Node bucket so a transferred NestJS service starts
 // under the right runtime and gets a reverse-proxy (not a static) vhost.
 func TestNestJSRuntimeAndAppType(t *testing.T) {
-	if got := frameworkToRuntimeKey("nestjs"); got != "nodejs" {
-		t.Errorf(`frameworkToRuntimeKey("nestjs") = %q, want "nodejs"`, got)
-	}
 	if got := resolveServiceAppType("nestjs", "backend"); got != "node" {
 		t.Errorf(`resolveServiceAppType("nestjs","backend") = %q, want "node"`, got)
 	}

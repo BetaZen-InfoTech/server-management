@@ -300,6 +300,14 @@ func main() {
 	// api_token_cipher under the destination's key — otherwise a migrated panel
 	// couldn't talk to Cloudflare and the post-transfer IP sweep would skip it.
 	transferService.SetCloudflareService(cloudflareService)
+	// Close Deploy Software deploys that were running when the process died (the
+	// queue is in memory, so they can never finish). Synchronous and BEFORE the
+	// transfer resume and the HTTP listener: both can start live deploys.
+	func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		projectService.RecoverStaleDeploymentsOnBoot(ctx)
+	}()
 	// Resume any transfers that were in progress when the backend went down.
 	// Steps are idempotent, so restarting from step 1 is safe.
 	if err := transferService.ResumeRunningTransfers(context.Background()); err != nil {

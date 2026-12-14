@@ -217,6 +217,9 @@ type ProjectService struct {
 	deployLocks sync.Map
 }
 
+// projectDeployBudget caps one service's deploy (install + build + start).
+const projectDeployBudget = 15 * time.Minute
+
 type deployJob struct {
 	serviceID primitive.ObjectID
 	trigger   string
@@ -2523,11 +2526,29 @@ func (s *ProjectService) removeServiceInternal(ctx context.Context, svc *models.
 // unit. Accepted actions: start, stop, restart. Frontend and static services
 // don't have a systemd unit — the call is a no-op with a friendly message so
 // "Stop all" works against mixed projects without the UI having to filter.
-func (s *ProjectService) ServiceAction(ctx context.Context, svcID, action string) error {
+//
+// The returned notice is non-empty when the action did something other than the
+// plain systemctl call: starting a service whose unit does not exist on this
+// server (typically after a migration) queues a deploy instead. (v3.1.305)
+func (s *ProjectService) ServiceAction(ctx context.Context, svcID, action string) (notice string, err error) {
 	svc, err := s.GetService(ctx, svcID)
 	if err != nil {
-		return err
+		return "", err
 	}
+	if svc.Role == "backend" && systemdUnitMissing(svc.SystemdUnit) {
+		switch action {
+		case "start", "restart", "run":
+			return s.queueUninstalledService(ctx, svc)
+		case "stop":
+			// Nothing to stop; just record the operator's intent.
+			s.setServiceStatus(ctx, svc.ID, "stopped")
+			return "", nil
+		}
+	}
+	return "", s.runServiceAction(ctx, svc, action)
+}
+
+func (s *ProjectService) runServiceAction(ctx context.Context, svc *models.ProjectService, action string) error {
 	// systemctl-driven actions need a unit; everything else (pull/install/build)
 	// can run for any role.
 	switch action {
@@ -2605,10 +2626,10 @@ func (s *ProjectService) ServiceAction(ctx context.Context, svcID, action string
 // ProjectAction fan-outs a systemctl operation across every backend service
 // in the project. Errors are accumulated so one broken service doesn't stop
 // the rest from being acted on.
-func (s *ProjectService) ProjectAction(ctx context.Context, projectID, action string) error {
+func (s *ProjectService) ProjectAction(ctx context.Context, projectID, action string) (notice string, err error) {
 	oid, err := primitive.ObjectIDFromHex(projectID)
 	if err != nil {
-		return fmt.Errorf("invalid project id")
+		return "", fmt.Errorf("invalid project id")
 	}
 	// "pull" is project-level only — fetches new commits ONCE at
 	// proj.ProjectDir so every service in the project sees the new source
@@ -2617,11 +2638,11 @@ func (s *ProjectService) ProjectAction(ctx context.Context, projectID, action st
 	if action == "pull" {
 		proj, err := s.loadProject(ctx, oid)
 		if err != nil {
-			return fmt.Errorf("load project: %w", err)
+			return "", fmt.Errorf("load project: %w", err)
 		}
 		token, err := s.decryptPAT(proj)
 		if err != nil {
-			return fmt.Errorf("decrypt PAT: %w", err)
+			return "", fmt.Errorf("decrypt PAT: %w", err)
 		}
 		// Build the canonical remote URL with the current token injected.
 		remoteURL := proj.GitRepoURL
@@ -2637,7 +2658,7 @@ func (s *ProjectService) ProjectAction(ctx context.Context, projectID, action st
 			}
 		}
 		if remoteURL == "" {
-			return fmt.Errorf("project has no Repository URL")
+			return "", fmt.Errorf("project has no Repository URL")
 		}
 		if token != "" && strings.HasPrefix(remoteURL, "https://") {
 			rest := remoteURL[len("https://"):]
@@ -2679,7 +2700,7 @@ func (s *ProjectService) ProjectAction(ctx context.Context, projectID, action st
 					})
 				}
 			}
-			return firstErr
+			return "", firstErr
 		}
 		// New layout, single shared clone. If only one branch is in use
 		// (the common case), sync once. If multiple branches are in use
@@ -2701,7 +2722,7 @@ func (s *ProjectService) ProjectAction(ctx context.Context, projectID, action st
 		}
 		syncErr, _, head := s.inPlaceSync(ctx, gitOpsDir, remoteURL, branch, token, proj.User)
 		if syncErr != nil {
-			return fmt.Errorf("git pull: %s", sanitiseGitError(syncErr, token))
+			return "", fmt.Errorf("git pull: %s", sanitiseGitError(syncErr, token))
 		}
 		// Stamp the new HEAD on every service that's on the SAME branch
 		// we just synced — services on other branches keep their old SHA
@@ -2711,22 +2732,36 @@ func (s *ProjectService) ProjectAction(ctx context.Context, projectID, action st
 				"$set": bson.M{"last_commit_sha": head, "updated_at": time.Now()},
 			})
 		}
-		return nil
+		return "", nil
 	}
 	svcs, err := s.listServicesForProject(ctx, oid)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var firstErr error
-	for _, svc := range svcs {
+	var uninstalled []primitive.ObjectID
+	for i := range svcs {
+		svc := &svcs[i]
 		if svc.Role != "backend" || svc.SystemdUnit == "" {
 			continue
 		}
-		if err := s.ServiceAction(ctx, svc.ID.Hex(), action); err != nil && firstErr == nil {
+		// No unit on this server → it needs a deploy, not a systemctl call.
+		// Collected and run as one ordered batch instead of N queue entries
+		// fighting over the project's deploy lock. (v3.1.305)
+		if (action == "start" || action == "restart") && systemdUnitMissing(svc.SystemdUnit) {
+			s.setServiceStatus(ctx, svc.ID, "pending")
+			uninstalled = append(uninstalled, svc.ID)
+			continue
+		}
+		if _, err := s.ServiceAction(ctx, svc.ID.Hex(), action); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	return firstErr
+	if len(uninstalled) > 0 {
+		go s.deployUninstalledServices(oid, uninstalled)
+		notice = fmt.Sprintf("%d service(s) were not installed on this server yet — deploying them now, one after another", len(uninstalled))
+	}
+	return notice, firstErr
 }
 
 // RollingRestart restarts every backend service in the project ONE AT A
@@ -2791,7 +2826,16 @@ func (s *ProjectService) runRollingRestart(oid primitive.ObjectID, eligible []mo
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
+	// A service with no unit here cannot be restarted. Deploy those after the
+	// rolling pass instead of letting the first one abort it. (v3.1.305)
+	var uninstalled []primitive.ObjectID
+	defer func() { s.deployUninstalledServices(oid, uninstalled) }()
 	for _, sv := range eligible {
+		if systemdUnitMissing(sv.SystemdUnit) {
+			s.setServiceStatus(ctx, sv.ID, "pending")
+			uninstalled = append(uninstalled, sv.ID)
+			continue
+		}
 		// Mark as restarting so the drawer flips this row to a blue
 		// "deploying"-style spinner. Re-uses the existing status enum
 		// rather than introducing a new value — UI treats "restarting"
@@ -2909,6 +2953,12 @@ func (s *ProjectService) runRestartAllProjectsRolling(projects []models.Project)
 		log.Info().Str("project", proj.Slug).Int("services", len(eligible)).Msg("panel-wide rolling restart: project")
 
 		for _, sv := range eligible {
+			if systemdUnitMissing(sv.SystemdUnit) {
+				// Not installed on this server: nothing to restart, and it must
+				// not stop the panel-wide pass for everyone else.
+				log.Warn().Str("project", proj.Slug).Str("service", sv.Name).Msg("panel-wide rolling restart: service has no unit on this server, skipping — deploy it from Deploy Software")
+				continue
+			}
 			s.db.Collection(database.ColProjectServices).UpdateOne(ctx, bson.M{"_id": sv.ID}, bson.M{
 				"$set": bson.M{"status": "restarting", "updated_at": time.Now()},
 			})
@@ -3428,7 +3478,7 @@ func (s *ProjectService) startWorker() {
 					)
 				}
 			}()
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), projectDeployBudget)
 			defer cancel()
 			s.runDeploy(ctx, job)
 		}()
@@ -3495,7 +3545,11 @@ func (s *ProjectService) projDeployMutex(projectIDHex string) *sync.Mutex {
 // holds it for the whole batch and calls this in strict sl_no order so a
 // project's services deploy strictly one-after-another, in serial order.
 func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc *models.ProjectService, proj *models.Project) {
-	s.db.Collection(database.ColProjectServices).UpdateOne(ctx, bson.M{"_id": svc.ID}, bson.M{"$set": bson.M{"status": "deploying"}})
+	// Progress is saved on a context that outlives the deploy's own budget. A
+	// deploy that ran out of time could otherwise not record that it failed, and
+	// stayed "Deploying…" forever. (v3.1.305)
+	dbCtx := context.WithoutCancel(ctx)
+	s.db.Collection(database.ColProjectServices).UpdateOne(dbCtx, bson.M{"_id": svc.ID}, bson.M{"$set": bson.M{"status": "deploying"}})
 
 	logPath := fmt.Sprintf("/var/log/serverpanel/projects/%s/%s-%d.log", proj.Slug, svc.Name, time.Now().Unix())
 	os.MkdirAll(filepath.Dir(logPath), 0755)
@@ -3519,7 +3573,12 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 		Steps:     steps,
 		Progress:  0,
 	}
-	res, _ := s.db.Collection(database.ColProjectDeployments).InsertOne(ctx, dep)
+	res, err := s.db.Collection(database.ColProjectDeployments).InsertOne(dbCtx, dep)
+	if err != nil {
+		log.Error().Err(err).Str("service", svc.Name).Msg("deploy: could not create the deployment record")
+		s.setServiceStatus(dbCtx, svc.ID, "error")
+		return
+	}
 	depID, _ := res.InsertedID.(primitive.ObjectID)
 
 	// Step transition helpers. Persist on every boundary so a polling UI
@@ -3527,7 +3586,7 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 	totalSteps := len(steps)
 	startStep := func(idx int) {
 		now := time.Now()
-		s.db.Collection(database.ColProjectDeployments).UpdateOne(ctx, bson.M{"_id": depID}, bson.M{
+		s.db.Collection(database.ColProjectDeployments).UpdateOne(dbCtx, bson.M{"_id": depID}, bson.M{
 			"$set": bson.M{
 				fmt.Sprintf("steps.%d.status", idx):     "in_progress",
 				fmt.Sprintf("steps.%d.started_at", idx): now,
@@ -3537,7 +3596,7 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 	}
 	completeStep := func(idx int, details string) {
 		now := time.Now()
-		s.db.Collection(database.ColProjectDeployments).UpdateOne(ctx, bson.M{"_id": depID}, bson.M{
+		s.db.Collection(database.ColProjectDeployments).UpdateOne(dbCtx, bson.M{"_id": depID}, bson.M{
 			"$set": bson.M{
 				fmt.Sprintf("steps.%d.status", idx):       "completed",
 				fmt.Sprintf("steps.%d.completed_at", idx): now,
@@ -3548,7 +3607,7 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 	}
 	skipStep := func(idx int, reason string) {
 		now := time.Now()
-		s.db.Collection(database.ColProjectDeployments).UpdateOne(ctx, bson.M{"_id": depID}, bson.M{
+		s.db.Collection(database.ColProjectDeployments).UpdateOne(dbCtx, bson.M{"_id": depID}, bson.M{
 			"$set": bson.M{
 				fmt.Sprintf("steps.%d.status", idx):       "skipped",
 				fmt.Sprintf("steps.%d.completed_at", idx): now,
@@ -3559,7 +3618,7 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 	}
 	failStep := func(idx int, errMsg string) {
 		now := time.Now()
-		s.db.Collection(database.ColProjectDeployments).UpdateOne(ctx, bson.M{"_id": depID}, bson.M{
+		s.db.Collection(database.ColProjectDeployments).UpdateOne(dbCtx, bson.M{"_id": depID}, bson.M{
 			"$set": bson.M{
 				fmt.Sprintf("steps.%d.status", idx):       "failed",
 				fmt.Sprintf("steps.%d.completed_at", idx): now,
@@ -3569,13 +3628,16 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 	}
 
 	finalize := func(status, errMsg string, commit string) {
+		if status == "error" && ctx.Err() != nil {
+			errMsg = strings.TrimSpace(fmt.Sprintf("Deploy stopped: it did not finish within %d minutes.\n\n%s", int(projectDeployBudget.Minutes()), errMsg))
+		}
 		now := time.Now()
 		progress := 100
 		if status != "running" && status != "success" {
 			// On error, freeze progress at whatever step number got us
 			// here — don't snap to 100%.
 			var existing models.ProjectDeployment
-			if e := s.db.Collection(database.ColProjectDeployments).FindOne(ctx, bson.M{"_id": depID}).Decode(&existing); e == nil {
+			if e := s.db.Collection(database.ColProjectDeployments).FindOne(dbCtx, bson.M{"_id": depID}).Decode(&existing); e == nil {
 				progress = existing.Progress
 			}
 		}
@@ -3588,7 +3650,7 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 		if commit != "" {
 			update["commit_sha"] = commit
 		}
-		s.db.Collection(database.ColProjectDeployments).UpdateOne(ctx, bson.M{"_id": depID}, bson.M{"$set": update})
+		s.db.Collection(database.ColProjectDeployments).UpdateOne(dbCtx, bson.M{"_id": depID}, bson.M{"$set": update})
 
 		// v3.1.70 — deployment.status and service.status describe DIFFERENT
 		// things and must use different enums:
@@ -3624,7 +3686,7 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 		if commit != "" {
 			svcUpdate["last_commit_sha"] = commit
 		}
-		s.db.Collection(database.ColProjectServices).UpdateOne(ctx, bson.M{"_id": svc.ID}, bson.M{"$set": svcUpdate})
+		s.db.Collection(database.ColProjectServices).UpdateOne(dbCtx, bson.M{"_id": svc.ID}, bson.M{"$set": svcUpdate})
 	}
 
 	token, err := s.decryptPAT(proj)
@@ -3772,10 +3834,7 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 	// dir inside the shared clone (no double-nesting). In LEGACY layout,
 	// the install_dir holds the full repo and the app lives at
 	// install_dir/<subpath>, so we resolve to that.
-	workDir := svc.InstallDir
-	if proj.ProjectDir == "" {
-		workDir = serviceWorkDir(svc.InstallDir, svc.GitSubpath)
-	}
+	workDir := projectServiceWorkDir(svc, proj)
 	// Pre-clean any stray package-lock.json / pnpm-lock.yaml / yarn.lock the
 	// previous deploy of a sibling service (or a tool like Next.js doing
 	// workspace auto-detect) may have leaked into the project's PARENT dir.
@@ -3824,34 +3883,30 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 	// --- Step 3: restart service ---
 	if svc.Role == "backend" && svc.SystemdUnit != "" {
 		startStep(3)
-		// Self-heal a missing unit file. The create path DELETES the unit
-		// when the first start didn't bind a port within 20s (to halt the
-		// crash-loop) — but a redeploy here only `systemctl restart`s, which
-		// silently no-ops on a non-existent unit, so the health check below
-		// then reports a phantom "port never opened" crash forever and the
-		// service can never recover from the UI (its files build & run fine).
-		// If the unit is gone, rebuild it from the stored service config
-		// before restarting.
-		unitPath := "/etc/systemd/system/" + svc.SystemdUnit + ".service"
-		if _, statErr := os.Stat(unitPath); os.IsNotExist(statErr) {
-			if startCmd := renderStartCmd(svc.StartCmd, svc.Port); strings.TrimSpace(startCmd) != "" {
-				env := map[string]string{}
-				for k, v := range svc.EnvVars {
-					env[k] = v
-				}
-				env["PORT"] = fmt.Sprintf("%d", svc.Port)
-				if runtimeBinDir != "" {
-					env["PATH"] = runtimeBinDir + ":/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"
-				}
-				if err := agent.CreateSystemdUnit(ctx, svc.SystemdUnit, svc.User, workDir, startCmd, env); err != nil {
-					appendLog(logPath, "recreate unit: "+err.Error())
-				} else {
-					appendLog(logPath, "recreated missing systemd unit "+svc.SystemdUnit)
-				}
+		// Self-heal a missing unit file. The create path DELETES the unit when
+		// the first start didn't bind a port within 20s, and a migration never
+		// copies it, so rebuild it from the stored service config.
+		restartDetail := "systemctl restart " + svc.SystemdUnit
+		var restartErr error
+		if systemdUnitMissing(svc.SystemdUnit) {
+			restartDetail = "created and started " + svc.SystemdUnit
+			if restartErr = installProjectServiceUnit(ctx, svc, workDir, runtimeBinDir); restartErr == nil {
+				appendLog(logPath, "recreated missing systemd unit "+svc.SystemdUnit)
 			}
+		} else {
+			// A unit that hit its crash-restart limit refuses to start until
+			// its failure counter is cleared.
+			agent.RunCommand(ctx, "systemctl", "reset-failed", svc.SystemdUnit)
+			_, restartErr = agent.RunCommand(ctx, "systemctl", "restart", svc.SystemdUnit)
 		}
-		agent.RunCommand(ctx, "systemctl", "restart", svc.SystemdUnit)
-		completeStep(3, "systemctl restart "+svc.SystemdUnit)
+		if restartErr != nil {
+			msg := "could not start " + svc.SystemdUnit + ": " + restartErr.Error()
+			appendLog(logPath, msg)
+			failStep(3, msg)
+			finalize("error", msg, commit)
+			return
+		}
+		completeStep(3, restartDetail)
 		// --- Step 4: health check (port bind) ---
 		startStep(4)
 		// Re-detect the listening port in case the app's hardcoded listen
@@ -3954,6 +4009,9 @@ func (s *ProjectService) inPlaceSync(ctx context.Context, gitOpsDir, remoteURL, 
 	mu := muIface.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
+	if removed := removeStaleGitLocks(gitOpsDir, time.Now()); len(removed) > 0 {
+		log.Warn().Str("dir", gitOpsDir).Strs("locks", removed).Msg("removed abandoned git lock files before sync")
+	}
 	// safeArgs prefixes every git invocation with -c safe.directory=<dir>
 	// so the panel (running as root) can operate on dirs owned by the
 	// project user (e.g. jagoanaandadhara) without git refusing with
@@ -4906,7 +4964,7 @@ func (s *ProjectService) runProjectPullAndEnqueue(proj *models.Project, oid prim
 			continue
 		}
 		job := deployJob{serviceID: id, trigger: trigger, skipPull: skipPull, projectPullCommit: projectPullCommit}
-		dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		dctx, dcancel := context.WithTimeout(context.Background(), projectDeployBudget)
 		s.runDeployLocked(dctx, job, svc, proj)
 		dcancel()
 	}

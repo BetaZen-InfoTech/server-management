@@ -2552,8 +2552,10 @@ function ProjectDetailDrawer({
     const verb = action === "install" ? "Installing packages" : action === "build" ? "Building" : action === "run" ? "Starting" : `${action.charAt(0).toUpperCase()}${action.slice(1)}ing`;
     const t = toast.loading(`${svc.name}: ${verb}…`);
     try {
-      await api.post(`/projects/${project.id}/services/${svc.id}/action/${action}`);
-      toast.success(`${svc.name}: ${action} complete`, { id: t });
+      const r = await api.post(`/projects/${project.id}/services/${svc.id}/action/${action}`);
+      // The service had no unit on this server (e.g. right after a migration),
+      // so the backend queued a full deploy instead of just starting it.
+      toast.success(r.data?.data?.deploy_queued ? r.data.message : `${svc.name}: ${action} complete`, { id: t });
       refresh();
     } catch (e: any) {
       toast.error(e?.response?.data?.error?.message || `${action} failed`, { id: t });
@@ -2564,8 +2566,8 @@ function ProjectDetailDrawer({
     if (action === "stop" && !await confirmAction({ title: "Stop?", description: `Stop every backend service in "${project.name}"?`, danger: true, confirmLabel: "Stop" })) return;
     setActionInFlight(action);
     try {
-      await api.post(`/projects/${project.id}/action/${action}`);
-      toast.success(`Project ${action} complete`);
+      const r = await api.post(`/projects/${project.id}/action/${action}`);
+      toast.success(r.data?.data?.deploy_queued ? r.data.message : `Project ${action} complete`);
       // Backend writes the new status to MongoDB synchronously inside
       // ServiceAction, so a single refresh() is enough — no setTimeout
       // race. We refresh explicitly so the toolbar buttons re-evaluate

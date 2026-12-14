@@ -555,8 +555,12 @@ func (h *ProjectHandler) DeployService(c *fiber.Ctx) error {
 // toggle the systemd unit's run state.
 func (h *ProjectHandler) ServiceAction(c *fiber.Ctx) error {
 	action := c.Params("action")
-	if err := h.service.ServiceAction(c.UserContext(), c.Params("svc"), action); err != nil {
+	notice, err := h.service.ServiceAction(c.UserContext(), c.Params("svc"), action)
+	if err != nil {
 		return response.BadRequest(c, err.Error(), nil)
+	}
+	if notice != "" {
+		return response.SuccessMessage(c, notice, fiber.Map{"deploy_queued": true})
 	}
 	return response.SuccessMessage(c, "action "+action+" completed", nil)
 }
@@ -566,8 +570,12 @@ func (h *ProjectHandler) ServiceAction(c *fiber.Ctx) error {
 // a config change" without having to click through each service.
 func (h *ProjectHandler) ProjectAction(c *fiber.Ctx) error {
 	action := c.Params("action")
-	if err := h.service.ProjectAction(c.UserContext(), c.Params("id"), action); err != nil {
+	notice, err := h.service.ProjectAction(c.UserContext(), c.Params("id"), action)
+	if err != nil {
 		return response.BadRequest(c, err.Error(), nil)
+	}
+	if notice != "" {
+		return response.SuccessMessage(c, notice, fiber.Map{"deploy_queued": true})
 	}
 	return response.SuccessMessage(c, "project "+action+" completed", nil)
 }
