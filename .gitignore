@@ -114,3 +114,8 @@ _TempMyServer.pem
 # Per-session scheduled-tasks lock — machine/session-local runtime state
 # (sessionId + pid), rewritten every session. Not shared state.
 .claude/scheduled_tasks.lock
+
+# Built on the server by install.sh / bzpanel deploy. Must stay ignored: deploy
+# stashes untracked files, which would remove the running binaries.
+/bin/
+/webroot/
