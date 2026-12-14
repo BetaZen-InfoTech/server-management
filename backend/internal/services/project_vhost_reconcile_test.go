@@ -6,58 +6,60 @@ import (
 	"testing"
 
 	"github.com/betazeninfotech/whm-cpanel-management/internal/models"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
-// TestSelectStaticFrontendDomains verifies the selection that drives
-// ReconcileAllProjectVhosts: only static-frontend primary domains are returned
-// (the class a server transfer clobbers into a generic public_html vhost),
-// deduped by domain, and backends / empty domains are excluded.
-func TestSelectStaticFrontendDomains(t *testing.T) {
-	oid := primitive.NewObjectID()
-	svcs := []models.ProjectService{
-		{ProjectID: oid, Role: "frontend", PrimaryDomain: "menu.example.com", BuildDir: "/home/u/proj/dist"},
-		{ProjectID: oid, Role: "backend", PrimaryDomain: "api.example.com", Port: 3000},
-		{ProjectID: oid, Role: "static", PrimaryDomain: "docs.example.com", BuildDir: "/home/u/docs/dist"},
-		{ProjectID: oid, Role: "frontend", PrimaryDomain: "menu.example.com"}, // duplicate domain → collapsed
-		{ProjectID: oid, Role: "frontend", PrimaryDomain: ""},                 // no domain → skipped
+func TestSelectAppDomains(t *testing.T) {
+	got := selectAppDomains([]models.ProjectService{
+		{Name: "api", Role: "backend", PrimaryDomain: "both.com", Port: 3001},
+		{Name: "web", Role: "frontend", PrimaryDomain: "both.com"},
+		{Name: "site", Role: "static", PrimaryDomain: "static.com"},
+		{Name: "app", Role: "backend", PrimaryDomain: "app.com", Port: 3002},
+		{Name: "noport", Role: "backend", PrimaryDomain: "noport.com"},
+		{Name: "worker", Role: "worker", PrimaryDomain: "worker.com", Port: 3003},
+		{Name: "nodomain", Role: "frontend"},
+	})
+	want := map[string]string{"both.com": "web", "static.com": "site", "app.com": "app"}
+	if len(got) != len(want) {
+		t.Errorf("got %d domains, want %d: %v", len(got), len(want), got)
 	}
-
-	got := selectStaticFrontendDomains(svcs)
-
-	if len(got) != 2 {
-		t.Fatalf("want 2 static-frontend domains, got %d: %v", len(got), got)
-	}
-	if _, ok := got["menu.example.com"]; !ok {
-		t.Error("menu.example.com (frontend) should be selected")
-	}
-	if _, ok := got["docs.example.com"]; !ok {
-		t.Error("docs.example.com (static) should be selected")
-	}
-	if _, ok := got["api.example.com"]; ok {
-		t.Error("api.example.com (backend) must NOT be selected — backends keep their proxy vhost")
-	}
-	// The representative service for the menu domain must carry its build_dir so
-	// the rebuilt vhost serves the SPA (not the first, build-dir-less duplicate).
-	if bd := got["menu.example.com"].BuildDir; bd != "/home/u/proj/dist" {
-		t.Errorf("menu representative build_dir = %q, want the first (built) entry's dir", bd)
+	for d, n := range want {
+		if got[d].Name != n {
+			t.Errorf("%s -> %q, want %q", d, got[d].Name, n)
+		}
 	}
 }
 
-// TestSelectStaticFrontendDomains_Empty confirms a project with only backends
-// (or nothing) yields no rebuild targets — so a reconcile on such a box is a
-// no-op rather than touching healthy reverse-proxy vhosts.
-func TestSelectStaticFrontendDomains_Empty(t *testing.T) {
-	oid := primitive.NewObjectID()
-	svcs := []models.ProjectService{
-		{ProjectID: oid, Role: "backend", PrimaryDomain: "a.example.com", Port: 8080},
-		{ProjectID: oid, Role: "backend", PrimaryDomain: "b.example.com", Port: 8081},
+// Only the plain public_html config a transfer writes is replaced.
+func TestServiceVhostNeedsHeal(t *testing.T) {
+	avail, enabled := t.TempDir(), t.TempDir()
+	const php = "    location ~ \\.php$ { fastcgi_pass unix:/run/php/x.sock; }\n"
+	for _, c := range []struct {
+		name, body, buildDir string
+		enabled, want        bool
+	}{
+		{"default-static", "root /home/u/domains/d/public_html;\n" + php, "/home/u/p/dist", true, true},
+		{"default-backend", "root /home/u/domains/d/public_html;\n" + php, "", true, true},
+		{"proxied", "location / { proxy_pass http://127.0.0.1:3000; }", "", true, false},
+		{"built", "location / { root /home/u/p/dist; }", "/home/u/p/dist", true, false},
+		{"docroot-set-by-hand", "root /home/u/p/dist;\n" + php, "/home/u/p/dist", true, false},
+		{"maintenance", "# MAINTENANCE MODE START\n" + php, "", true, false},
+		{"suspended", "root /var/www/sp-suspended;", "", true, false},
+		{"switched-off", "root /home/u/domains/d/public_html;\n" + php, "", false, false},
+	} {
+		if err := os.WriteFile(filepath.Join(avail, c.name), []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if c.enabled {
+			if err := os.WriteFile(filepath.Join(enabled, c.name), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := serviceVhostNeedsHeal(avail, enabled, c.name, c.buildDir, true); got != c.want {
+			t.Errorf("%s = %v, want %v", c.name, got, c.want)
+		}
 	}
-	if got := selectStaticFrontendDomains(svcs); len(got) != 0 {
-		t.Fatalf("want 0 targets for a backend-only project, got %d: %v", len(got), got)
-	}
-	if got := selectStaticFrontendDomains(nil); len(got) != 0 {
-		t.Fatalf("want 0 targets for nil services, got %d", len(got))
+	if !serviceVhostNeedsHeal(avail, enabled, "gone", "", true) || serviceVhostNeedsHeal(avail, enabled, "gone", "", false) {
+		t.Error("a domain without any config is repaired only when asked for")
 	}
 }
 

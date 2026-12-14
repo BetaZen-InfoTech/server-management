@@ -335,6 +335,11 @@ func main() {
 	// everything back without the operator clicking Start on every row.
 	// Runs in the background so it can't delay the HTTP listener.
 	go services.RunBootReconcile(context.Background(), db)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		projectService.RepairAppVhostsOnBoot(ctx)
+	}()
 
 	// Initialize handlers
 	authHandler := handlers.NewAuthHandler(authService)

@@ -9980,9 +9980,30 @@ const (
 	//     known CVEs. Some x/* and excelize advisories need a newer Go and remain.
 	// Not yet exercised on a live server: a full transfer with the new mail
 	// filter, and mail-cleanup --apply against a real PowerDNS.
+	//
+	// v3.1.307 — FIX: sites showing "Welcome to your new website!" after a server
+	// transfer although their app was running (theangelglobal.com and four
+	// Bizenly apps, 2026-12-14).
+	//   - The per-user file copy skipped every folder named env, dist, build or
+	//     target. That dropped real source (scripts/env/, so ~40 apps failed to
+	//     build) and built sites. Only unambiguous cache names are skipped now;
+	//     virtualenvs and Cargo targets are recognised by content.
+	//   - A service that failed to build during a transfer kept the plain
+	//     public_html nginx config, and no later deploy corrected it: deploys
+	//     reported success while visitors saw the default page. The config is now
+	//     checked after every successful deploy, at the end of a transfer (also
+	//     for backends, not just static sites) and at panel start. Only the plain
+	//     default config is replaced; suspended, maintenance and hand-written
+	//     ones are left alone, and the old file is restored if nginx refuses the
+	//     new one. A repaired domain without a certificate gets one on deploy.
+	//   - Services that fail during a transfer are deployed once more at its end,
+	//     and the transfer log names every app domain that still needs attention.
+	// The copy rules are tested with real GNU tar. A complete server-to-server
+	// transfer with this version has not been run yet. The copy rules come from
+	// the DESTINATION panel, so the new server must run v3.1.307 or later.
 	Major = 3
 	Minor = 1
-	Patch = 306
+	Patch = 307
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

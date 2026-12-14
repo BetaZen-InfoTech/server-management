@@ -522,6 +522,29 @@ func (s *TransferService) transferPanelRecords(ctx context.Context, jobID string
 	if rehy.WordPress != nil {
 		stats["rehy_wp_healed"] = rehy.WordPress.Healed
 	}
+	if rehy.Projects != nil {
+		stats["rehy_app_domains_healed"] = rehy.Projects.Healed
+		if rehy.Projects.Note != "" {
+			level := "info"
+			if rehy.Projects.Failed+rehy.Projects.Skipped > 0 {
+				level = "warn"
+			}
+			s.addLog(ctx, jobID, level, "App domains: "+rehy.Projects.Note, "panel-records")
+		}
+	}
+	// Second try for services that did not come up, now that everything they may
+	// depend on has arrived. In the background: builds can outlast the transfer.
+	if s.projectSvc != nil && len(picked) > 0 {
+		users := make([]string, 0, len(picked))
+		for u := range picked {
+			users = append(users, u)
+		}
+		if n, err := s.db.Collection(database.ColProjectServices).CountDocuments(ctx,
+			bson.M{"user": bson.M{"$in": users}, "status": "failed"}); err == nil && n > 0 {
+			s.addLog(ctx, jobID, "info", fmt.Sprintf("%d service(s) did not come up at first — deploying them once more in the background", n), "projects")
+			go s.projectSvc.RetryFailedServices(users)
+		}
+	}
 	if len(rehy.Skipped) > 0 {
 		s.addLog(ctx, jobID, "warn",
 			"post-transfer rehydrates skipped (services not wired): "+strings.Join(rehy.Skipped, "; "),
@@ -2147,7 +2170,8 @@ func (s *TransferService) recoverProjectService(ctx context.Context, jobID strin
 	}
 
 	// Only backends run as a process. Static sites are served by nginx; their
-	// vhost is rebuilt by ReconcileAllProjectVhosts at the end of the transfer.
+	// vhost is rebuilt by ReconcileAllProjectVhosts at the end of the transfer,
+	// which also covers a service that fails before it gets this far.
 	if svc.Role != "backend" || strings.TrimSpace(svc.StartCmd) == "" {
 		return nil
 	}

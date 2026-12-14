@@ -3964,6 +3964,14 @@ func (s *ProjectService) runDeployLocked(ctx context.Context, job deployJob, svc
 		skipStep(3, "static service — no systemd unit to restart")
 		skipStep(4, "static service — no port to health-check")
 	}
+	// The app is up; make sure its domain actually reaches it.
+	repaired, vhostErr := s.healVhostAfterDeploy(ctx, proj, svc)
+	if repaired {
+		appendLog(logPath, "nginx: "+svc.PrimaryDomain+" was serving the default page; it now serves this app")
+		defer s.issueMissingCert(proj, svc)
+	} else if vhostErr != nil {
+		appendLog(logPath, "nginx: "+svc.PrimaryDomain+" still serves the default page: "+vhostErr.Error())
+	}
 	// v3.1.66: was `finalize("running", "", commit)` — every successful
 	// deploy stayed at status="running" forever in project_deployments,
 	// and the WHM Deploy-Software activity list rendered finished

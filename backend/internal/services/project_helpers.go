@@ -875,26 +875,16 @@ func (s *ProjectService) reconcileVhostFor(ctx context.Context, proj *models.Pro
 	return agent.CreateProjectVhost(ctx, spec)
 }
 
-// selectStaticFrontendDomains returns, for the given services, each distinct
-// primary domain that hosts a STATIC frontend, mapped to a representative
-// service for that domain. These are the domains a server transfer clobbers:
-// the transfer registers the domain and gives it the generic PHP/public_html
-// vhost, overwriting the static vhost that should serve the built SPA from
-// build_dir — so the migrated site shows the "Welcome to your new website!"
-// placeholder instead of the app. Running backend/frontend services keep their
-// reverse-proxy vhost through a transfer, so their domains are intentionally
-// left out (no needless vhost churn / reloads). Pure (no I/O) so it is unit
-// tested directly.
-func selectStaticFrontendDomains(svcs []models.ProjectService) map[string]models.ProjectService {
+// selectAppDomains returns each distinct primary domain that a service answers
+// on, mapped to that service. A static frontend wins over a backend sharing the
+// domain, because its build folder decides whether the vhost can be written.
+func selectAppDomains(svcs []models.ProjectService) map[string]models.ProjectService {
 	out := map[string]models.ProjectService{}
 	for _, sv := range svcs {
-		if sv.PrimaryDomain == "" {
+		if !servesDomain(&sv) {
 			continue
 		}
-		if sv.Role != "frontend" && sv.Role != "static" {
-			continue
-		}
-		if _, ok := out[sv.PrimaryDomain]; !ok {
+		if old, ok := out[sv.PrimaryDomain]; !ok || (old.Role == "backend" && sv.Role != "backend") {
 			out[sv.PrimaryDomain] = sv
 		}
 	}
@@ -956,15 +946,17 @@ func staticServeMissingIndex(root string, hasProxies bool) bool {
 	return err != nil
 }
 
-// ReconcileAllProjectVhosts rebuilds the nginx vhost of every STATIC-frontend
-// project service from live DB state, restoring a site whose domain was
-// recreated as a generic public_html vhost during a server transfer so it once
-// again serves its built SPA from build_dir. Idempotent, best-effort (one
-// failure logs + moves on), certbot-free. Wired into RunAllRehydrates so it
-// runs automatically after every migration AND on the manual "Rehydrate all" /
-// `bzpanel heal-after-transfer` recovery paths — closing the gap where a
-// transfer rehydrated mail/DNS/FTP/etc. but never rebuilt project vhosts.
+// ReconcileAllProjectVhosts points every project-service domain back at its app
+// when nginx serves the plain public_html config there, or has no config for it,
+// as a server transfer can leave it. Domains that already reach their app are not
+// touched. Certbot-free and best-effort: one failure is counted and the rest go
+// on. Runs after every transfer, on "Rehydrate all" and on
+// `bzpanel heal-after-transfer`.
 func (s *ProjectService) ReconcileAllProjectVhosts(ctx context.Context) (*RehydrateResult, error) {
+	return s.reconcileAppVhosts(ctx, true)
+}
+
+func (s *ProjectService) reconcileAppVhosts(ctx context.Context, healMissing bool) (*RehydrateResult, error) {
 	res := &RehydrateResult{}
 	cur, err := s.db.Collection(database.ColProjectServices).Find(ctx, bson.M{})
 	if err != nil {
@@ -975,44 +967,65 @@ func (s *ProjectService) ReconcileAllProjectVhosts(ctx context.Context) (*Rehydr
 		return res, fmt.Errorf("decode project_services: %w", err)
 	}
 
-	targets := selectStaticFrontendDomains(svcs)
 	projCache := map[string]*models.Project{}
-	var needsBuild []string
-	for domain, sv := range targets {
+	var needsBuild, healed, failed []string
+	nginxChecked := false
+	for domain, sv := range selectAppDomains(svcs) {
 		res.Total++
+		if !serviceVhostNeedsHeal(nginxAvailableDir, nginxEnabledDir, domain, sv.BuildDir, healMissing) {
+			continue
+		}
+		if !nginxChecked {
+			// With nginx already failing its own test every rewrite would fail too.
+			if _, err := agent.RunCommand(ctx, "nginx", "-t"); err != nil {
+				return res, fmt.Errorf("nginx config has an error elsewhere, so nothing was changed: %w", err)
+			}
+			nginxChecked = true
+		}
 		proj := projCache[sv.ProjectID.Hex()]
 		if proj == nil {
 			var p models.Project
 			if e := s.db.Collection(database.ColProjects).FindOne(ctx, bson.M{"_id": sv.ProjectID}).Decode(&p); e != nil {
 				res.Failed++
+				failed = append(failed, domain)
 				fmt.Fprintf(os.Stderr, "[reconcile-project-vhosts] load project for %s: %v\n", domain, e)
 				continue
 			}
 			proj = &p
 			projCache[sv.ProjectID.Hex()] = proj
 		}
-		if err := s.rebuildProjectVhostNoCert(ctx, proj, domain, sv.AliasDomains, sv.Role, sv.PathPrefix, sv.Port, sv.BuildDir); err != nil {
+		if err := s.rebuildVhostOrRestore(ctx, proj, &sv); err != nil {
 			// A missing build is a SKIP, not a failure: the existing vhost is
-			// left untouched (no 500) and the operator must redeploy to produce
-			// the dist. Surface which domains need it so the heal summary flags
-			// them. (v3.1.284)
+			// left untouched (no 500) until a deploy produces the build, and
+			// that deploy repairs the vhost itself.
 			if errors.Is(err, errStaticNotBuilt) {
 				res.Skipped++
 				needsBuild = append(needsBuild, domain)
-				fmt.Fprintf(os.Stderr, "[reconcile-project-vhosts] %s: %v (skipped — needs redeploy)\n", domain, err)
-				continue
+			} else {
+				res.Failed++
+				failed = append(failed, domain)
 			}
-			res.Failed++
 			fmt.Fprintf(os.Stderr, "[reconcile-project-vhosts] %s: %v\n", domain, err)
 			continue
 		}
 		res.Healed++
+		healed = append(healed, domain)
 	}
-	if len(needsBuild) > 0 {
-		sort.Strings(needsBuild)
-		res.Note = fmt.Sprintf("%d static site(s) have no build on disk — redeploy to build: %s",
-			len(needsBuild), strings.Join(needsBuild, ", "))
+	var notes []string
+	for _, n := range []struct {
+		text string
+		list []string
+	}{
+		{"pointed back at their app", healed},
+		{"have no build on disk — redeploy to build", needsBuild},
+		{"could not be repaired", failed},
+	} {
+		if len(n.list) > 0 {
+			sort.Strings(n.list)
+			notes = append(notes, fmt.Sprintf("%d site(s) %s: %s", len(n.list), n.text, strings.Join(n.list, ", ")))
+		}
 	}
+	res.Note = strings.Join(notes, "; ")
 	return res, nil
 }
 

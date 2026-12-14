@@ -342,6 +342,14 @@ func remoteHasPigz(ctx context.Context, host string, port int, user, pass string
 // Pattern is glob-relative to each tar entry, NOT absolute — so
 // "node_modules" matches any node_modules/ at any depth under
 // /home/<user>/.
+//
+// Only names that can be nothing but a cache belong here. "env", "dist", "build"
+// and "target" were once listed and cost real files: a project's scripts/env/
+// source folder vanished, so about 40 apps failed to build after a migration,
+// and built sites arrived without their dist/ and showed the default page. They
+// are equally ordinary names inside uploaded sites and WordPress
+// (wp-includes/js/dist). Virtualenvs and Cargo targets are recognised by content
+// instead, see transferTarExcludeArgs.
 var transferTarExcludes = []string{
 	// Node.js
 	"node_modules",
@@ -367,7 +375,6 @@ var transferTarExcludes = []string{
 	// Python
 	"venv",
 	".venv",
-	"env",
 	"__pycache__",
 	"*.pyc",
 	".pytest_cache",
@@ -381,11 +388,21 @@ var transferTarExcludes = []string{
 	// Build / general caches
 	".cache",
 	".local/share/virtualenvs",
-	"target",         // Rust / Maven / Java build dirs
-	"build",
-	"dist",
 	".gradle",
 	".m2/repository",
+}
+
+// transferTarExcludeArgs renders the exclude options for the per-user tar. A
+// virtualenv of any name is recognised by its pyvenv.cfg, and a tool's cache
+// folder by the standard CACHEDIR.TAG file (Cargo's target/ has one).
+func transferTarExcludeArgs() string {
+	var b strings.Builder
+	for _, p := range transferTarExcludes {
+		b.WriteString(" --exclude=")
+		b.WriteString(shellSingleQuote(p))
+	}
+	b.WriteString(" --exclude-tag-all=pyvenv.cfg --exclude-caches-all")
+	return b.String()
 }
 
 // fileBackupDeadline gives the long tar + download of a whole /home/<user>
@@ -428,13 +445,8 @@ func RemoteBackupUserFilesProgress(ctx context.Context, host string, port int, u
 	if remoteHasPigz(ctx, host, port, user, pass) {
 		compressor = "pigz"
 	}
-	var excludes strings.Builder
-	for _, p := range transferTarExcludes {
-		excludes.WriteString(" --exclude=")
-		excludes.WriteString(shellSingleQuote(p))
-	}
 	tarCmd := fmt.Sprintf("tar --use-compress-program=%s%s -cf %s -C /home %s 2>/dev/null",
-		compressor, excludes.String(), remoteTmp, sysUser)
+		compressor, transferTarExcludeArgs(), remoteTmp, sysUser)
 	if _, err := SSHCommand(ctx, host, port, user, pass, tarCmd); err != nil {
 		return 0, fmt.Errorf("remote file backup failed: %w", err)
 	}
@@ -1221,13 +1233,8 @@ func RemoteBackupUserFiles(ctx context.Context, host string, port int, user, pas
 	ctx, cancel := fileBackupDeadline(ctx)
 	defer cancel()
 	remoteTmp := fmt.Sprintf("/tmp/transfer-files-%s.tar.gz", sysUser)
-	var excludes strings.Builder
-	for _, p := range transferTarExcludes {
-		excludes.WriteString(" --exclude=")
-		excludes.WriteString(shellSingleQuote(p))
-	}
 	_, err := SSHCommand(ctx, host, port, user, pass,
-		fmt.Sprintf("tar%s -czf %s -C /home %s 2>/dev/null", excludes.String(), remoteTmp, sysUser))
+		fmt.Sprintf("tar%s -czf %s -C /home %s 2>/dev/null", transferTarExcludeArgs(), remoteTmp, sysUser))
 	if err != nil {
 		return fmt.Errorf("remote file backup failed: %w", err)
 	}
