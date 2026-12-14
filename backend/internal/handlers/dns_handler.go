@@ -22,6 +22,16 @@ func NewDNSHandler(s *services.DNSService) *DNSHandler {
 // overrides. Kept a setter so NewDNSHandler's signature stays one-arg.
 func (h *DNSHandler) SetCloudflare(cf *services.CloudflareService) { h.cf = cf }
 
+// RegistryCheck lists nameservers the domain registry still has an old address
+// for. See services.CheckRegistryNameservers.
+func (h *DNSHandler) RegistryCheck(c *fiber.Ctx) error {
+	issues, err := h.service.RegistryNSIssues(c.UserContext(), c.Query("refresh") == "1")
+	if err != nil {
+		return response.InternalError(c, err.Error())
+	}
+	return response.Success(c, issues)
+}
+
 // SetProxyModeZone sets the per-domain Cloudflare orange-cloud override
 // (on/off/default) for a domain the caller owns, then reconciles the live zone.
 // Tenant scoping mirrors the DNS record endpoints (AssertCallerOwnsDomain).

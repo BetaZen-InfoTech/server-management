@@ -147,7 +147,7 @@ func TestStaleServerIPs_SyncSweepAndCleanup(t *testing.T) {
 			a("api.example.com", older), a("api.example.com", now), // the reported fault
 			a("lb.example.com", older), a("lb.example.com", now), // both are in the panel: wanted
 			a("gone.example.com", older),                             // not in the panel, only address
-			a("mail.example.com", older), a("mail.example.com", now), // mail is never touched
+			a("mail.example.com", older), a("mail.example.com", now), // the panel has no MX here: not our mail
 			a("unknown.example.com", other), a("unknown.example.com", now), // not our server
 			a("solo.example.com", now))
 	}
@@ -174,11 +174,21 @@ func TestStaleServerIPs_SyncSweepAndCleanup(t *testing.T) {
 
 	// 2. The clean-up that runs after an IP change.
 	seed()
-	if n, err := cf.RemoveFormerServerDuplicates(ctx); err != nil || n != 1 {
+	if n, err := cf.FixFormerServerRecords(ctx); err != nil || n != 1 {
 		t.Errorf("removed %d, %v; want 1", n, err)
 	}
 	if got := aRecords(mock, "example.com"); !reflect.DeepEqual(got, want) {
 		t.Errorf("after clean-up: %v\nwant            %v", got, want)
+	}
+
+	// 2b. Once the panel runs the mail, the mail host follows the server too.
+	ins(database.ColDNSRecords, bson.M{"zone_id": zone, "type": "MX", "name": "@", "value": "mailmx.example.net."})
+	add("example.com", a("mail.example.com", older), a("mail.example.com", old), a("gone.example.com", older))
+	if n, err := cf.FixFormerServerRecords(ctx); err != nil || n != 2 {
+		t.Errorf("fixed %d, %v; want 2", n, err)
+	}
+	if got := aRecords(mock, "example.com"); !reflect.DeepEqual(got, map[string][]string{"mail.example.com": {now}, "gone.example.com": {older}}) {
+		t.Errorf("after the mail host fix: %v", got)
 	}
 
 	// 3. The sweep itself, when the new IP is already there.

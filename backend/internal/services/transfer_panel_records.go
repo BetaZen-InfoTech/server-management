@@ -638,6 +638,11 @@ func (s *TransferService) transferPanelRecords(ctx context.Context, jobID string
 			"Destination IP sweep skipped — ConfigService not wired into TransferService (boot order issue)",
 			"panel-records")
 	}
+	if issues, err := CheckRegistryNameservers(ctx, s.db, true); err != nil {
+		s.addLog(ctx, jobID, "warn", "Could not check the nameserver addresses at the registry: "+err.Error(), "dns")
+	} else if msg := RegistryNSMessage(issues); msg != "" {
+		s.addLog(ctx, jobID, "warn", "ACTION NEEDED: "+msg, "dns")
+	}
 
 	// Summary log so the operator sees what landed.
 	pieces := make([]string, 0, len(stats))

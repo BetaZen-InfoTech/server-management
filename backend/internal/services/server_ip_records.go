@@ -12,6 +12,7 @@ import (
 	"github.com/betazeninfotech/whm-cpanel-management/internal/agent"
 	"github.com/betazeninfotech/whm-cpanel-management/internal/database"
 	"github.com/betazeninfotech/whm-cpanel-management/internal/models"
+	"github.com/betazeninfotech/whm-cpanel-management/pkg/cloudflare"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 )
@@ -388,11 +389,15 @@ type StaleIPRecord struct {
 	// then hands out both, so part of the visits fail; removing the old one is safe.
 	// When false the old IP is the name's only address, so it is reported only.
 	Duplicate bool
+	// Mail marks the mail.<domain> host of a domain whose mail this panel runs. Its
+	// only address can be corrected: the mailboxes are certainly on this server.
+	Mail bool
+	ttl  int
 }
 
 // StaleServerIPRecords lists the Cloudflare A records that point at one of oldIPs
-// in every Cloudflare zone of this panel. Mail hosts and records the panel itself
-// has with that address are left out. Zones that could not be read are returned
+// in every Cloudflare zone of this panel. Records the panel itself has with that
+// address are left out, and so are mail hosts of domains whose mail is elsewhere. Zones that could not be read are returned
 // as errors, so "nothing found" is never a guess.
 func (s *CloudflareService) StaleServerIPRecords(ctx context.Context, oldIPs map[string]bool, currentIP string) ([]StaleIPRecord, []error, error) {
 	if currentIP == "" || len(oldIPs) == 0 {
@@ -428,8 +433,9 @@ func (s *CloudflareService) StaleServerIPRecords(ctx context.Context, oldIPs map
 			continue
 		}
 		domain := normalizeDomain(z.Domain)
-		wanted := map[string]bool{}
+		wanted, mailHere := map[string]bool{}, false
 		for _, r := range local {
+			mailHere = mailHere || strings.EqualFold(r.Type, "MX")
 			if strings.EqualFold(r.Type, "A") {
 				wanted[normalizeName(r.Name, domain)+"|"+strings.TrimSpace(r.Value)] = true
 			}
@@ -443,29 +449,47 @@ func (s *CloudflareService) StaleServerIPRecords(ctx context.Context, oldIPs map
 		for _, r := range recs {
 			ip, name := strings.TrimSpace(r.Content), normalizeName(r.Name, domain)
 			if !strings.EqualFold(r.Type, "A") || !oldIPs[ip] || ip == currentIP ||
-				wanted[name+"|"+ip] || isMailRecord(r.Type, r.Name, r.Content, "") {
+				wanted[name+"|"+ip] {
+				continue
+			}
+			mail := isMailRecord(r.Type, r.Name, r.Content, "")
+			if mail && !mailHere {
 				continue
 			}
 			out = append(out, StaleIPRecord{Zone: domain, ZoneID: z.CloudflareZoneID, RecordID: r.ID,
-				Name: name, IP: ip, Proxied: r.Proxied, Duplicate: onCurrent[name]})
+				Name: name, IP: ip, Proxied: r.Proxied, Duplicate: onCurrent[name], Mail: mail, ttl: r.TTL})
+			if mail {
+				onCurrent[name] = true // the first is corrected, so any other is a duplicate
+			}
 		}
 	}
 	return out, zoneErrs, nil
 }
 
-// RemoveDuplicateIPRecords deletes the Duplicate records of a list and returns
-// the ones it removed. It stops at the first error.
-func (s *CloudflareService) RemoveDuplicateIPRecords(ctx context.Context, list []StaleIPRecord) ([]StaleIPRecord, error) {
+// Fixable reports whether the record can be corrected without asking.
+func (r StaleIPRecord) Fixable() bool { return r.Duplicate || r.Mail }
+
+// FixStaleIPRecords deletes the duplicates of a list, points mail hosts at
+// currentIP, and returns the records it changed. It stops at the first error.
+func (s *CloudflareService) FixStaleIPRecords(ctx context.Context, list []StaleIPRecord, currentIP string) ([]StaleIPRecord, error) {
 	provider, _, err := s.providerFor(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var removed []StaleIPRecord
 	for _, r := range list {
-		if !r.Duplicate {
+		if !r.Fixable() {
 			continue
 		}
-		if err := provider.DeleteRecord(ctx, r.ZoneID, r.RecordID); err != nil {
+		var err error
+		if r.Duplicate {
+			err = provider.DeleteRecord(ctx, r.ZoneID, r.RecordID)
+		} else {
+			proxied := r.Proxied
+			_, err = provider.UpdateRecord(ctx, r.ZoneID, r.RecordID,
+				cloudflare.RecordParams{Type: "A", Name: r.Name, Content: currentIP, TTL: r.ttl, Proxied: &proxied})
+		}
+		if err != nil {
 			return removed, fmt.Errorf("%s (%s): %w", r.Name, r.IP, err)
 		}
 		removed = append(removed, r)
@@ -473,9 +497,9 @@ func (s *CloudflareService) RemoveDuplicateIPRecords(ctx context.Context, list [
 	return removed, nil
 }
 
-// RemoveFormerServerDuplicates removes, at Cloudflare, the second A record that
-// still points at a server this panel used to run on.
-func (s *CloudflareService) RemoveFormerServerDuplicates(ctx context.Context) (int, error) {
+// FixFormerServerRecords corrects, at Cloudflare, what still points at a server
+// this panel used to run on: second A records and mail hosts.
+func (s *CloudflareService) FixFormerServerRecords(ctx context.Context) (int, error) {
 	current, former := PanelServerIPs(ctx, s.db)
 	list, zoneErrs, err := s.StaleServerIPRecords(ctx, former, current)
 	if err == ErrCloudflareDisabled || err == ErrCloudflareNoToken {
@@ -484,7 +508,7 @@ func (s *CloudflareService) RemoveFormerServerDuplicates(ctx context.Context) (i
 	if err != nil {
 		return 0, err
 	}
-	removed, err := s.RemoveDuplicateIPRecords(ctx, list)
+	removed, err := s.FixStaleIPRecords(ctx, list, current)
 	if err == nil && len(zoneErrs) > 0 {
 		err = fmt.Errorf("%d zone(s) could not be checked, first: %w", len(zoneErrs), zoneErrs[0])
 	}

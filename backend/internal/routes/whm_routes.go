@@ -327,6 +327,7 @@ func RegisterWHMRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database, h
 	// Registered BEFORE /zones/* so Fiber doesn't try to match
 	// "bulk-ttl" against the :domain wildcard.
 	dns.Post("/bulk-ttl", middleware.RequirePermission("dns.manage"), h.DNS.BulkUpdateTTL)
+	dns.Get("/registry-check", middleware.RequireRole("vendor_owner"), h.DNS.RegistryCheck)
 	dns.Get("/zones", middleware.RequirePermission("dns.view"), h.DNS.ListZones)
 	dns.Get("/zones/:domain", middleware.RequirePermission("dns.view"), h.DNS.GetZone)
 	dns.Post("/zones", middleware.RequirePermission("dns.manage"), h.DNS.CreateZone)

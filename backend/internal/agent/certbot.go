@@ -48,6 +48,13 @@ var certbotRetryMarkers = []string{
 
 func certbotErrRetryable(s string) bool {
 	s = strings.ToLower(s)
+	// Let's Encrypt answered and refused. Its text can hold "query timed out", but
+	// every further try uses up one of the five failures per hour it allows a name.
+	for _, m := range []string{"some challenges have failed", "dns problem", "too many", "ratelimited"} {
+		if strings.Contains(s, m) {
+			return false
+		}
+	}
 	for _, m := range certbotRetryMarkers {
 		if strings.Contains(s, m) {
 			return true

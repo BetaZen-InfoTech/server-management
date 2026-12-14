@@ -165,6 +165,9 @@ func EnsureDefaultWebAssets(ctx context.Context, logoDataURL string) error {
 	// install.sh additionally drops a systemd-tmpfiles rule for boot-time
 	// persistence. Best-effort: nginx's own reload self-heal remains the backstop.
 	ensureNginxTempDirs(ctx)
+	if err := ensureNginxRenewHook(); err != nil {
+		return fmt.Errorf("certbot nginx hook: %w", err)
+	}
 
 	logoDataURL = strings.TrimSpace(logoDataURL)
 	if err := os.WriteFile(welcomeLogoFile, []byte(logoDataURL), 0644); err != nil {

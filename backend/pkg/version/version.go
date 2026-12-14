@@ -10037,9 +10037,21 @@ const (
 	//     account loses access. A folder already at the new account is kept aside.
 	//   - Refused while an app or project service of another account uses the domain.
 	// POST /api/v1/whm/domains/:id/move {"user": "..."}; platform owner only.
+	// 3.1.310 — what a server move leaves outside the server
+	//   * Nameserver addresses at the domain registry: after a move the registry
+	//     can still hand out the old server's IP for ns1/ns2, so every domain on
+	//     the panel's own nameservers loads only sometimes. No record on the
+	//     server can correct it. The WHM dashboard, the transfer log and
+	//     `bzpanel stale-ips` now say which names, and what to set at the registrar.
+	//   * mail.<domain> at Cloudflare follows the server when the panel runs the
+	//     domain's mail (it was skipped, so mail apps kept the old address).
+	//   * Certificates stuck on a name that no longer exists (cname.<site>) are
+	//     renewed without it, once a day or with `bzpanel renew-repair`.
+	//   * nginx reloads after certbot's own renewals, so it serves the new one.
+	//   * A refused Let's Encrypt check is no longer repeated six times.
 	Major = 3
 	Minor = 1
-	Patch = 309
+	Patch = 310
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

@@ -6,6 +6,7 @@ import { useAuthStore } from "@/store/auth";
 import toast from "react-hot-toast";
 import { CpuRamHistoryCard } from "@/components/HistoryMiniCharts";
 import TopProcessesCard from "@/components/TopProcessesCard";
+import RegistryNameserverWarning from "@/components/RegistryNameserverWarning";
 import {
   Globe, AppWindow, Database, ShieldCheck, Activity,
   ArrowUpRight, Server, HardDrive, Cpu, MemoryStick,
@@ -262,6 +263,8 @@ export default function DashboardPage() {
           Refresh
         </Button>
       </div>
+
+      <RegistryNameserverWarning />
 
       {/* Stats Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

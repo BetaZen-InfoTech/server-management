@@ -164,6 +164,8 @@ func main() {
 		err = cmdMailHostSSL(args)
 	case "mail-host", "ensure-mail-host", "mail-hostname-setup":
 		err = cmdMailHost(args)
+	case "renew-repair":
+		err = cmdRenewRepair()
 	case "stale-ips", "old-ips":
 		err = cmdStaleIPs(args)
 	case "mail-cleanup", "unused-mail-records":
@@ -348,6 +350,9 @@ Commands:
                              by live NS, leaves unresolved/third-party untouched,
                              idempotent. Runs automatically after Sync Panel Records.
                              Aliases: reconcile-providers, dns-reconcile.
+  renew-repair               Renew certificates that are stuck because one of their
+                             names (an old cname.<site> alias) no longer exists.
+                             The panel also does this once a day.
   stale-ips [<old-ip>...]    List Cloudflare A records that still point at an old
                              server of this panel (the addresses it remembers,
                              plus any you name). A name that has both the old and
@@ -3441,8 +3446,17 @@ func cmdReconcileProviders() error {
 	return nil
 }
 
-// cmdStaleIPs lists, and with --apply removes, the second A record Cloudflare still
-// has for an old server. See CloudflareService.StaleServerIPRecords.
+func cmdRenewRepair() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	defer cancel()
+	fmt.Println("Checking certificates that run out within 30 days (this can take some minutes)…")
+	fixed, failed := services.NewSSLService(nil).RepairBlockedRenewals(ctx)
+	fmt.Printf("✓ renewed %d certificate(s), %d failed\n", fixed, failed)
+	return nil
+}
+
+// cmdStaleIPs lists, and with --apply fixes, the A records Cloudflare still has for
+// an old server. See CloudflareService.StaleServerIPRecords.
 func cmdStaleIPs(args []string) error {
 	apply := false
 	var named []string
@@ -3473,6 +3487,11 @@ func cmdStaleIPs(args []string) error {
 	cfSvc.SetAPIBase(cfg.CloudflareAPIBase)
 
 	current, old := services.PanelServerIPs(ctx, db)
+	if issues, err := services.CheckRegistryNameservers(ctx, db, true); err != nil {
+		fmt.Printf("  ! could not check the registry: %v\n", err)
+	} else if msg := services.RegistryNSMessage(issues); msg != "" {
+		fmt.Printf("\n  !! %s\n\n", msg)
+	}
 	if current == "" {
 		return fmt.Errorf("this panel's own IP is not recorded yet; start the panel once first")
 	}
@@ -3492,21 +3511,24 @@ func cmdStaleIPs(args []string) error {
 	dups := 0
 	for _, r := range list {
 		what := "only this old IP — change it yourself if the site is on this server"
-		if r.Duplicate {
+		if r.Fixable() {
 			dups++
 			what = "old duplicate (the name also has " + current + ")"
+			if !r.Duplicate {
+				what = "mail host — will be changed to " + current
+			}
 		}
 		fmt.Printf("  %-44s %-16s %s\n", r.Name, r.IP, what)
 	}
 	for _, e := range zoneErrs {
 		fmt.Printf("  ! could not check %v\n", e)
 	}
-	fmt.Printf("\n%d record(s) on an old IP, %d of them duplicates\n", len(list), dups)
+	fmt.Printf("\n%d record(s) on an old IP, %d of them can be fixed\n", len(list), dups)
 	if dups == 0 {
 		return nil
 	}
 	if !apply {
-		fmt.Println("Nothing was changed. Run again with --apply to remove the old duplicates.")
+		fmt.Println("Nothing was changed. Run again with --apply to fix them.")
 		return nil
 	}
 	blob, err := json.MarshalIndent(list, "", "  ")
@@ -3515,15 +3537,15 @@ func cmdStaleIPs(args []string) error {
 	}
 	backup := fmt.Sprintf("/root/bzpanel-stale-ips-%d.json", time.Now().Unix())
 	if err := os.WriteFile(backup, blob, 0o600); err != nil {
-		return fmt.Errorf("could not save a copy first, so nothing was removed: %w", err)
+		return fmt.Errorf("could not save a copy first, so nothing was changed: %w", err)
 	}
-	removed, err := cfSvc.RemoveDuplicateIPRecords(ctx, list)
-	fmt.Printf("✓ removed %d record(s); copy saved in %s\n", len(removed), backup)
+	removed, err := cfSvc.FixStaleIPRecords(ctx, list, current)
+	fmt.Printf("✓ fixed %d record(s); copy saved in %s\n", len(removed), backup)
 	if err != nil {
 		return err
 	}
 	if _, err := services.RememberFormerServerIPs(ctx, db, named, "stale-ips"); err != nil {
-		return fmt.Errorf("records removed, but the old IP could not be remembered: %w", err)
+		return fmt.Errorf("records fixed, but the old IP could not be remembered: %w", err)
 	}
 	return nil
 }

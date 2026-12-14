@@ -2096,7 +2096,7 @@ func (s *ConfigService) ReassignServerIP(ctx context.Context, oldIP, newIP strin
 			summary["cloudflare_web_records"] = n
 		}
 		// A name can also still carry the address of an even older server.
-		if n, err := s.cloudflare.RemoveFormerServerDuplicates(ctx); err != nil {
+		if n, err := s.cloudflare.FixFormerServerRecords(ctx); err != nil {
 			summary["cloudflare_duplicates_error"] = err.Error()
 		} else {
 			summary["cloudflare_duplicates_removed"] = n

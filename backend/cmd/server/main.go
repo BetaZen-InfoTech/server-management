@@ -1064,6 +1064,34 @@ func main() {
 		}
 	}()
 
+	// What a server move leaves behind, once a day: certificates that can no longer
+	// renew, Cloudflare records of a former server, and nameserver addresses the
+	// registry still has for it (only reported — the registrar must change those).
+	go func() {
+		sweep := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+			defer cancel()
+			if n, err := cloudflareService.FixFormerServerRecords(ctx); err != nil {
+				log.Warn().Err(err).Msg("former server records: not all could be checked")
+			} else if n > 0 {
+				log.Info().Int("fixed", n).Msg("former server records corrected at Cloudflare")
+			}
+			if issues, err := services.CheckRegistryNameservers(ctx, db, true); err == nil && len(issues) > 0 {
+				log.Warn().Msg(services.RegistryNSMessage(issues))
+			}
+			if fixed, failed := sslService.RepairBlockedRenewals(ctx); fixed+failed > 0 {
+				log.Info().Int("fixed", fixed).Int("failed", failed).Msg("stuck certificate renewals repaired")
+			}
+		}
+		time.Sleep(5 * time.Minute)
+		sweep()
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			sweep()
+		}
+	}()
+
 	// Daily domain maintenance — two passes back-to-back:
 	//
 	//  1. WHOIS refresh on every APEX domain (subdomains skipped — they
