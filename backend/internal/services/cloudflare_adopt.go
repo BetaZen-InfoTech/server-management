@@ -97,7 +97,8 @@ func cfValueToPanel(r cloudflare.DNSRecord) string {
 //
 // An A value on a former IP of this server is not taken over when the name also
 // has the current IP: that is a leftover of a server move and the daily clean-up
-// removes it at Cloudflare.
+// removes it at Cloudflare. A DKIM key the panel has is kept too: it is the key
+// this server signs with.
 func planCloudflareAdopt(domain string, zoneID primitive.ObjectID, local []models.DNSRecord, cf []cloudflare.DNSRecord, currentIP string, formerIPs map[string]bool) []AdoptChange {
 	type key struct{ typ, name string }
 	rel := func(fqdn string) string {
@@ -119,6 +120,17 @@ func planCloudflareAdopt(domain string, zoneID primitive.ObjectID, local []model
 			continue
 		}
 		k := key{t, normalizeName(r.Name, domain)}
+		// "menu.example.com.example.com": a name typed in full where a short one
+		// was expected. The panel cannot hold such a name: it would read it as
+		// "menu" and add the value there.
+		if n := rel(k.name); n == domain || strings.HasSuffix(n, "."+domain) {
+			continue
+		}
+		// A DKIM key the panel has is the key this server signs with. Cloudflare's
+		// copy is the one to correct, which the next sync does.
+		if t == "TXT" && strings.Contains(k.name, "._domainkey.") && len(localBy[k]) > 0 {
+			continue
+		}
 		cfBy[k] = append(cfBy[k], r)
 	}
 	for k, recs := range cfBy {

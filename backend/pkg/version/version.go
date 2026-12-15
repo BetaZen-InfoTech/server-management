@@ -10094,9 +10094,15 @@ const (
 	//   - ProjectService.IssueMissingCerts: once a day, an app domain without a
 	//     certificate that now reaches this server gets one and HTTPS is turned
 	//     on. Reachability is tested first with a file in the challenge folder.
+	//
+	// 3.1.315 — two things the first live comparison showed. The take-over from
+	//   Cloudflare keeps a DKIM key the panel has (it is the key this server
+	//   signs with; Cloudflare had the old server's), and skips a Cloudflare
+	//   name written twice over ("menu.example.com.example.com"), which the
+	//   panel would have read as "menu".
 	Major = 3
 	Minor = 1
-	Patch = 314
+	Patch = 315
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

@@ -37,6 +37,7 @@ func TestPlanCloudflareAdopt(t *testing.T) {
 		{Type: "TXT", Name: "@", Value: "v=spf1 a:mailmx.example.net ~all"},
 		{Type: "TXT", Name: "@", Value: `"v=spf1 a:mailmx.example.net ~all"`}, // the same one, read back from PowerDNS
 		{Type: "TXT", Name: "_dmarc", Value: "v=DMARC1; p=none"},
+		{Type: "TXT", Name: "mail._domainkey", Value: "v=DKIM1; k=rsa; p=KEYOFTHISSERVER"},
 		{Type: "A", Name: "menu", Value: now},
 		{Type: "A", Name: "onlypanel", Value: now},
 		{Type: "NS", Name: "@", Value: "ns1.panel.test."},
@@ -52,11 +53,15 @@ func TestPlanCloudflareAdopt(t *testing.T) {
 		{ID: "8", Type: "NS", Name: "example.com", Content: "a.ns.cloudflare.com"},
 		{ID: "9", Type: "SRV", Name: "_sip._tcp.example.com", Content: "1 5060 sip.example.com"},
 		{ID: "10", Type: "CNAME", Name: "shop.example.com", Content: "shops.example.net", TTL: 1},
+		{ID: "11", Type: "TXT", Name: "mail._domainkey.example.com", Content: `"v=DKIM1; k=rsa; p=KEYOFTHEOLDSERVER"`, TTL: 1},
+		{ID: "12", Type: "TXT", Name: "google._domainkey.example.com", Content: `"v=DKIM1; k=rsa; p=GOOGLE"`, TTL: 1},
+		{ID: "13", Type: "A", Name: "menu.example.com.example.com", Content: "203.0.113.7", TTL: 1},
 	}
 	got := planCloudflareAdopt("example.com", zone, local, cf, now, map[string]bool{old: true})
 	want := []string{
 		"replace A @ [9.9.9.9] -> [179.0.0.9]",
 		"replace TXT @ [v=spf1 a:mailmx.example.net ~all,v=spf1 a:mailmx.example.net ~all] -> [v=spf1 include:_spf.google.com ~all]",
+		"add TXT google._domainkey [] -> [v=dkim1; k=rsa; p=google]",
 		"add A legacy [] -> [1.2.3.4]", // only the old IP: kept as it is, reported by stale-ips
 		"add CNAME shop [] -> [shops.example.net]",
 		"add A www [] -> [179.0.0.9]",
@@ -73,7 +78,7 @@ func TestPlanCloudflareAdopt(t *testing.T) {
 			if c.Type == "CNAME" && r.Value != "shops.example.net." {
 				t.Errorf("CNAME value = %q", r.Value)
 			}
-			if c.Type == "TXT" && r.Value != "v=spf1 include:_spf.google.com ~all" {
+			if c.Type == "TXT" && c.Name == "@" && r.Value != "v=spf1 include:_spf.google.com ~all" {
 				t.Errorf("TXT value = %q", r.Value)
 			}
 		}
