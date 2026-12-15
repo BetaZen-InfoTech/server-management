@@ -10065,9 +10065,15 @@ const (
 	//     the shared host instead of mail.<domain>.
 	//   * Cloudflare A records of a mail host are no longer moved to the new IP
 	//     (3.1.310): they are removed instead.
+	// 3.1.312 — the mail host clean-up changes DNS first, then the certificates.
+	//   `certbot delete` waited for the renewal timer's run, about two minutes
+	//   per certificate, so on the live server the clean-up was stopped before it
+	//   reached DNS, and the running renewal brought some certificates back. The
+	//   files are now removed directly (after the backup), and lineages known only
+	//   by their renewal config or an empty folder are found too.
 	Major = 3
 	Minor = 1
-	Patch = 311
+	Patch = 312
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

@@ -247,25 +247,29 @@ func RetireLegacyMailHosts(ctx context.Context, db *mongo.Database, cf *Cloudfla
 		rep.Changes = append(rep.Changes, planMailHostRetire(z, shared, ours, hosts)...)
 	}
 
+	// DNS first: it is what mail and Let's Encrypt look at, and it is quick.
+	if apply && len(rep.Changes) > 0 {
+		// A copy of every record before it changes, so any of them can be put back.
+		blob, err := json.MarshalIndent(rep.Changes, "", "  ")
+		if err == nil {
+			if err = os.MkdirAll(mailHostBackupDir, 0o700); err == nil {
+				p := filepath.Join(mailHostBackupDir, fmt.Sprintf("mail-host-records-%d.json", time.Now().Unix()))
+				if err = os.WriteFile(p, blob, 0o600); err == nil {
+					rep.RecordBackup = p
+				}
+			}
+		}
+		if err != nil {
+			return rep, fmt.Errorf("could not save a copy of the records first, so none was changed: %w", err)
+		}
+		applyMailHostChanges(ctx, db, cf, rep)
+	}
+
 	certs, backup, err := agent.RetireMailHostCerts(ctx, keep, apply)
 	rep.Certs, rep.CertBackup = certs, backup
 	if err != nil {
 		rep.Errors = append(rep.Errors, err.Error())
 	}
-	if !apply || len(rep.Changes) == 0 {
-		return rep, nil
-	}
-	// A copy of every record before it changes, so any of them can be put back.
-	if blob, err := json.MarshalIndent(rep.Changes, "", "  "); err == nil {
-		if os.MkdirAll(mailHostBackupDir, 0o700) == nil {
-			p := filepath.Join(mailHostBackupDir, fmt.Sprintf("mail-host-records-%d.json", time.Now().Unix()))
-			if err := os.WriteFile(p, blob, 0o600); err != nil {
-				return rep, fmt.Errorf("could not save a copy of the records first, so none was changed: %w", err)
-			}
-			rep.RecordBackup = p
-		}
-	}
-	applyMailHostChanges(ctx, db, cf, rep)
 	return rep, nil
 }
 

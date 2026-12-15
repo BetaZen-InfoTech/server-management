@@ -24,6 +24,7 @@ var (
 	dovecotSNIConf      = "/etc/dovecot/conf.d/99-panel-mail-sni.conf"
 	mailSSLSweepCron    = "/etc/cron.d/serverpanel-mail-ssl-sweep"
 	mailRetireBackupDir = "/var/backups/bzpanel"
+	certbotRenewalDir   = "/etc/letsencrypt/renewal"
 )
 
 // RetiredMailCert is one mail.<x> host whose certificate or SNI entry goes.
@@ -147,21 +148,34 @@ func RetireMailHostCerts(ctx context.Context, keep map[string]bool, apply bool) 
 	}
 	drop := func(h string) bool { return isRetirableMailHost(h, keep) }
 
-	entries, _ := os.ReadDir(certbotLiveDir)
-	for _, e := range entries {
-		name := e.Name()
-		if !e.IsDir() || !drop(name) {
+	// Lineages: a live certificate, a renewal config, or an empty folder that a
+	// transfer left behind. A certificate that also covers another name stays.
+	lineages := map[string]bool{}
+	if entries, err := os.ReadDir(certbotLiveDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				lineages[e.Name()] = true
+			}
+		}
+	}
+	confs, _ := filepath.Glob(filepath.Join(certbotRenewalDir, "*.conf"))
+	for _, c := range confs {
+		lineages[strings.TrimSuffix(filepath.Base(c), ".conf")] = true
+	}
+	for name := range lineages {
+		if !drop(name) {
 			continue
 		}
-		names, ok := certNames(certbotLiveDir, name)
-		if !ok {
-			continue
+		if names, ok := certNames(certbotLiveDir, name); ok {
+			mailOnly := len(names) > 0
+			for _, n := range names {
+				mailOnly = mailOnly && drop(n)
+			}
+			if !mailOnly {
+				continue
+			}
 		}
-		mailOnly := len(names) > 0
-		for _, n := range names {
-			mailOnly = mailOnly && drop(n)
-		}
-		if !mailOnly || usedOutsideMailSNI(ctx, name) {
+		if usedOutsideMailSNI(ctx, name) {
 			continue
 		}
 		get(name).Cert = true
@@ -250,14 +264,22 @@ func RetireMailHostCerts(ctx context.Context, keep map[string]bool, apply bool) 
 		_ = ReloadNginx(ctx)
 	}
 
-	// 5. The certificates, last: nothing points at them any more.
+	// 5. The certificates, last: nothing points at them any more. The files are
+	// removed directly, as `certbot delete` does: that command waits for any
+	// certbot run in progress, which can be the whole renewal timer.
 	var firstErr error
 	for _, r := range list {
 		if !r.Cert {
 			continue
 		}
-		if _, err := runCertbot(ctx, "delete", "--cert-name", r.Host, "--non-interactive"); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("certbot delete %s: %w", r.Host, err)
+		for _, p := range []string{
+			filepath.Join(certbotRenewalDir, r.Host+".conf"),
+			filepath.Join(certbotLiveDir, r.Host),
+			filepath.Join(filepath.Dir(certbotLiveDir), "archive", r.Host),
+		} {
+			if err := os.RemoveAll(p); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("remove %s: %w", p, err)
+			}
 		}
 	}
 	return list, backup, firstErr
