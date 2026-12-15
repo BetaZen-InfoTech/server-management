@@ -142,7 +142,7 @@ func (s *MailDiagnosticService) Diagnose(_ context.Context) (*DiagnosticReport, 
 				c.Resolution = []string{
 					"Click 'Auto-fix' to run `systemctl start dovecot && systemctl enable dovecot`.",
 					"If the start fails, the journal tail above tells you why. Common causes:",
-					"  • CERT MISSING — dovecot config references /etc/letsencrypt/live/<host>/fullchain.pem that no longer exists. Run `bzpanel mail-ssl-sweep` to re-issue, OR edit /etc/dovecot/conf.d/10-ssl.conf to point at the panel's snake-oil cert.",
+					"  • CERT MISSING — dovecot config references /etc/letsencrypt/live/<host>/fullchain.pem that no longer exists. Run `bzpanel mail-host-ssl` to issue the shared mail host certificate, OR edit /etc/dovecot/conf.d/10-ssl.conf to point at the panel's snake-oil cert.",
 					"  • CONFIG PARSE ERROR — `dovecot -n` (run on the server) prints the offending line. Often /etc/dovecot/users has a malformed row from a botched bulk upload (the 'users line shape' check below catches this).",
 					"  • PORT 143 IN USE — another process bound it. `ss -ltnp 'sport = :143'` (server) shows the offender; stop it then start dovecot.",
 					"After the fix, re-run the diagnostic; ports 143 + 993 should also flip to PASS.",
@@ -332,7 +332,7 @@ func checkDovecotConfig() Check {
 		c.Detail = strings.TrimSpace(string(out))
 		c.Resolution = []string{
 			"Read the Detail section above — Dovecot's parser names the file + line number.",
-			"Most common: a cert path in /etc/dovecot/conf.d/10-ssl.conf points at a Let's Encrypt cert that no longer exists. Run `bzpanel mail-ssl-sweep` to re-issue, OR sed the missing path back to the snake-oil default (`ssl_cert = </etc/ssl/certs/dovecot.pem` + `ssl_key = </etc/ssl/private/dovecot.pem`).",
+			"Most common: a cert path in /etc/dovecot/conf.d/10-ssl.conf points at a Let's Encrypt cert that no longer exists. Run `bzpanel mail-host-ssl` to issue the shared mail host certificate, OR sed the missing path back to the snake-oil default (`ssl_cert = </etc/ssl/certs/dovecot.pem` + `ssl_key = </etc/ssl/private/dovecot.pem`).",
 			"Other cause: a syntax typo in /etc/dovecot/dovecot.conf or one of /etc/dovecot/conf.d/*.conf — back up + remove the offending stanza.",
 			"After editing, run `dovecot -n` on the server. Exit 0 = config OK; then `systemctl start dovecot`.",
 		}

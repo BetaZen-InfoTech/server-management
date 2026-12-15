@@ -10049,9 +10049,25 @@ const (
 	//     renewed without it, once a day or with `bzpanel renew-repair`.
 	//   * nginx reloads after certbot's own renewals, so it serves the new one.
 	//   * A refused Let's Encrypt check is no longer repeated six times.
+	// 3.1.311 — the per-domain mail host mail.<domain> is retired
+	//   * Every domain's MX already pointed at the shared mail host (Server
+	//     Settings → Mail Hostname). The old mail.<domain> records, MX records that
+	//     still name them, and SPF records with an old server IP are removed or
+	//     corrected at Cloudflare, in PowerDNS and in the panel; so are the
+	//     mail.<domain> certificates with their Postfix/Dovecot SNI entries. Only
+	//     names whose every address is this server (or a former one) are touched.
+	//     A copy is saved under /var/backups/bzpanel first.
+	//   * Runs once a day and after Reassign IP; `bzpanel mail-host-cleanup
+	//     [--apply]` lists (and removes) on demand.
+	//   * No mail.<domain> certificate is issued after a site certificate any
+	//     more, the hourly mail-ssl-sweep cron is removed, a transfer no longer
+	//     copies mail.<domain> certificates, and the Mail Suite's Enable Mail sets
+	//     the shared host instead of mail.<domain>.
+	//   * Cloudflare A records of a mail host are no longer moved to the new IP
+	//     (3.1.310): they are removed instead.
 	Major = 3
 	Minor = 1
-	Patch = 310
+	Patch = 311
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

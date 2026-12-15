@@ -170,10 +170,16 @@ func main() {
 		err = cmdStaleIPs(args)
 	case "mail-cleanup", "unused-mail-records":
 		err = cmdMailCleanup(args)
-	case "mail-ssl":
-		err = cmdMailSSL(args)
-	case "mail-ssl-sweep":
-		err = cmdMailSSLSweep()
+	case "mail-host-cleanup", "retire-mail-hosts", "mail-hosts":
+		err = cmdMailHostCleanup(args)
+	case "mail-ssl", "mail-ssl-sweep":
+		// Retired in v3.1.311 with the per-domain mail.<domain> hosts. The hourly
+		// cron of older installs still calls mail-ssl-sweep: stay quiet for it.
+		_ = os.Remove("/etc/cron.d/serverpanel-mail-ssl-sweep")
+		if cmd == "mail-ssl" {
+			fmt.Println("mail.<domain> certificates are retired: every mailbox uses the shared mail host.")
+			fmt.Println("Use `bzpanel mail-host-ssl` for its certificate, `bzpanel mail-host-cleanup` to remove old mail.<domain> leftovers.")
+		}
 	case "heal-unit-limits", "fix-unit-limits", "raise-fd-limits":
 		err = cmdHealUnitLimits(args)
 	case "default-pages", "error-pages", "apply-error-pages", "welcome-pages":
@@ -212,26 +218,15 @@ Commands:
                              database creation works. One-shot fix for the
                              "not authorized to execute command createUser"
                              error on the WHM Databases page.
-  mail-ssl-sweep             Walk every panel-tracked domain and run
-                             mail-ssl for each. Cron-safe + idempotent
-                             — newly-added domains get their mail
-                             cert + SNI wiring on the next sweep pass
-                             once public DNS lights up. install.sh
-                             writes an hourly cron entry; operator
-                             can also run it manually after a bulk
-                             domain import.
-  mail-ssl <domain>          Issue Let's Encrypt cert for mail.<domain>
-                             and wire Postfix + Dovecot SNI dispatch so
-                             strict clients (Gmail "Send mail as",
-                             Outlook 365, modern Thunderbird) accept the
-                             cert. Required to fix the "Authentication
-                             error" Gmail shows when configuring the
-                             panel as an outbound SMTP relay — the
-                             default snake-oil cert fails Gmail's TLS
-                             validation BEFORE auth is sent. Pre-flight:
-                             mail.<domain> A record must point at this
-                             server and port 80 must be reachable.
-                             Idempotent.
+  mail-host-cleanup          List what the old per-domain mail hosts left behind:
+                             mail.<domain> records at Cloudflare / PowerDNS / the
+                             panel, MX records that still name them, SPF records
+                             with an old server IP, and mail.<domain> certificates
+                             with their Postfix/Dovecot SNI entries. Only lists;
+                             --apply removes them after saving a copy under /root
+                             and /var/backups/bzpanel. Only records pointing at this
+                             server (or a former one) are touched. The panel also
+                             does this once a day. Aliases: retire-mail-hosts.
   heal-mail                  Dedupe /etc/dovecot/users and
                              /etc/postfix/virtual_mailbox_maps so the LAST
                              entry per mailbox (most recent password)
@@ -1217,7 +1212,7 @@ func interactiveMenu() error {
 		fmt.Println("  9) Rebuild from on-disk source (no git pull)")
 		fmt.Println(" 10) Heal DNS — backfill A/CNAME for orphan subdomains")
 		fmt.Println(" 11) Heal Mail — dedupe dovecot/postfix mailbox files")
-		fmt.Println(" 12) Mail SSL — issue LE cert for mail.<domain> + SNI wire-up")
+		fmt.Println(" 12) Mail hosts — remove old mail.<domain> records + certificates")
 		fmt.Println(" 13) Heal www — fix nginx server_name + reissue cert with www+cname SAN")
 		fmt.Println("  0) Exit")
 		fmt.Println()
@@ -1255,13 +1250,14 @@ func interactiveMenu() error {
 		case "11":
 			actionErr = cmdHealMail()
 		case "12":
-			d := prompt("Domain (without 'mail.' prefix; e.g. iaj.cx): ")
-			d = strings.TrimSpace(d)
-			if d == "" {
+			if actionErr = cmdMailHostCleanup(nil); actionErr != nil {
+				break
+			}
+			if strings.TrimSpace(prompt("Remove them now? Type yes: ")) != "yes" {
 				fmt.Println("cancelled")
 				break
 			}
-			actionErr = cmdMailSSL([]string{d})
+			actionErr = cmdMailHostCleanup([]string{"--apply"})
 		case "13":
 			actionErr = cmdHealWWW()
 		default:
@@ -3514,9 +3510,6 @@ func cmdStaleIPs(args []string) error {
 		if r.Fixable() {
 			dups++
 			what = "old duplicate (the name also has " + current + ")"
-			if !r.Duplicate {
-				what = "mail host — will be changed to " + current
-			}
 		}
 		fmt.Printf("  %-44s %-16s %s\n", r.Name, r.IP, what)
 	}
@@ -3539,7 +3532,7 @@ func cmdStaleIPs(args []string) error {
 	if err := os.WriteFile(backup, blob, 0o600); err != nil {
 		return fmt.Errorf("could not save a copy first, so nothing was changed: %w", err)
 	}
-	removed, err := cfSvc.FixStaleIPRecords(ctx, list, current)
+	removed, err := cfSvc.FixStaleIPRecords(ctx, list)
 	fmt.Printf("✓ fixed %d record(s); copy saved in %s\n", len(removed), backup)
 	if err != nil {
 		return err
@@ -4001,538 +3994,102 @@ func cmdDiagMailLogin(args []string) error {
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// mail-ssl — issue LE cert for mail.<domain> + wire SNI dispatch
-// ---------------------------------------------------------------------------
-//
-// Why this exists: install.sh ships Postfix + Dovecot with the Ubuntu
-// snake-oil cert (CN = system hostname, self-signed). Strict mail
-// clients — Gmail's "Send mail as", Outlook 365, modern Thunderbird
-// — abort BEFORE sending AUTH credentials when the TLS cert
-// hostname doesn't match the connection target AND the chain is
-// untrusted. Result: "Authentication error. Check your username and
-// password" — even when the credentials are correct. Roundcube
-// auto-login keeps working because it talks to localhost:143 with
-// TLS verification disabled, so the cert is never validated.
-//
-// Fix: issue a real Let's Encrypt cert covering mail.<domain> via
-// the existing webroot challenge, then wire Postfix's
-// tls_server_sni_maps + Dovecot's local_name SNI dispatch so the
-// right cert is served per connection target. Multi-tenant safe —
-// each domain gets its own entry, no cross-tenant cert leakage.
-//
-// Idempotent — re-running on an already-configured domain refreshes
-// the cert (certbot is itself idempotent) and re-asserts the SNI
-// entries (which are dedup-checked before append).
-//
-// Pre-flight checks:
-//   - mail.<domain> A record points at this server's public IP
-//     (otherwise the HTTP-01 challenge times out and certbot fails)
-//   - port 80 is open (already true on every install.sh-provisioned
-//     box; the panel's nginx already serves /.well-known)
-
-func cmdMailSSL(args []string) error {
-	if len(args) < 1 {
-		return errors.New("usage: bzpanel mail-ssl <domain>  (issues LE cert for mail.<domain> and wires Postfix/Dovecot SNI)")
+// cmdMailHostCleanup lists, and with --apply removes, what the old per-domain
+// mail host model left behind: mail.<domain> records (Cloudflare, PowerDNS, the
+// panel), MX records that still name them, SPF records with an old server IP, and
+// the mail.<domain> certificates with their Postfix/Dovecot SNI entries. The panel
+// also does this once a day. See services.RetireLegacyMailHosts.
+func cmdMailHostCleanup(args []string) error {
+	apply := false
+	for _, a := range args {
+		if a != "--apply" {
+			return fmt.Errorf("unknown argument %q — usage: bzpanel mail-host-cleanup [--apply]", a)
+		}
+		apply = true
 	}
-	domain := strings.TrimSpace(args[0])
-	domain = strings.TrimSuffix(strings.TrimPrefix(domain, "mail."), ".")
-	if !validDomain(domain) {
-		return fmt.Errorf("invalid domain: %q", domain)
-	}
-	mailHost := "mail." + domain
-	fmt.Printf("→ wiring mail SSL for %s\n", mailHost)
-
 	cfg := config.Load()
-	email := ""
-	if owner, err := findSuperAdmin(cfg); err == nil {
-		email = owner.email
-	}
-	if email == "" {
-		email = "admin@" + domain
-	}
-
-	// Fast path: cert already on disk (e.g. transferred from a previous
-	// server, or hand-issued out-of-band). Skip the DNS pre-flight,
-	// nginx helper-vhost write, and certbot call — jump straight to
-	// the postfix/dovecot SNI wire-up. This makes mail-ssl idempotent
-	// in the post-transfer scenario where DNS still points at the
-	// SOURCE server but the cert files have already been copied to
-	// this box. Operator (or the transfer pipeline) just needs the
-	// SNI map + dovecot config + renewal hook in place.
-	certPath := fmt.Sprintf("/etc/letsencrypt/live/%s/fullchain.pem", mailHost)
-	keyPath := fmt.Sprintf("/etc/letsencrypt/live/%s/privkey.pem", mailHost)
-	if fi, err := os.Stat(certPath); err == nil && fi.Size() > 0 {
-		fmt.Printf("→ existing cert found at %s — skipping DNS check + certbot, just wiring SNI\n", certPath)
-		if err := postfixSNIUpsert(mailHost, certPath, keyPath); err != nil {
-			return fmt.Errorf("postfix sni: %w", err)
-		}
-		if err := dovecotSNIUpsert(mailHost, certPath, keyPath); err != nil {
-			return fmt.Errorf("dovecot sni: %w", err)
-		}
-		fmt.Println("→ reloading postfix")
-		if err := run("postmap", "-F", "hash:/etc/postfix/sni-map"); err != nil {
-			return fmt.Errorf("postmap -F: %w", err)
-		}
-		_ = run("systemctl", "reload", "postfix")
-		fmt.Println("→ reloading dovecot")
-		_ = run("systemctl", "reload", "dovecot")
-		_ = writeMailSSLRenewHook()
-		fmt.Println()
-		fmt.Println("✓ mail SSL re-wired for", mailHost, "(cert already present)")
-		return nil
-	}
-
-	// Pre-flight: resolve mail.<domain> against PUBLIC DNS (1.1.1.1)
-	// and compare to this server's public IP. The HTTP-01 challenge
-	// the certbot run below performs is initiated by Let's Encrypt
-	// — it resolves the hostname publicly and tries to fetch the
-	// challenge file from THAT IP. If mail.<domain> is parked on a
-	// different host, certbot fails after a 30+ second wait with a
-	// generic "unauthorized 404" that doesn't make the cause
-	// obvious. Catching this up-front saves the operator a retry
-	// cycle and produces a clearly-actionable error.
-	publicIP := strings.TrimSpace(cfg.ServerIP)
-	if publicIP != "" {
-		out, err := exec.Command("dig", "+short", "+time=3", "+tries=1", "@1.1.1.1", "A", mailHost).Output()
-		if err == nil {
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			resolved := []string{}
-			for _, l := range lines {
-				l = strings.TrimSpace(l)
-				if l != "" {
-					resolved = append(resolved, l)
-				}
-			}
-			if len(resolved) == 0 {
-				return fmt.Errorf("public DNS resolution for %s returned no A records — set an A record pointing at %s before re-running",
-					mailHost, publicIP)
-			}
-			matched := false
-			for _, r := range resolved {
-				if r == publicIP {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return fmt.Errorf("public DNS for %s resolves to %v but this server's IP is %s — the LE HTTP-01 challenge would land on the wrong host. Update the A record at your DNS provider, wait for propagation, then re-run",
-					mailHost, resolved, publicIP)
-			}
-			fmt.Printf("→ DNS check ok: %s → %s\n", mailHost, publicIP)
-		}
-		// If `dig` is unavailable we just skip the pre-flight. certbot
-		// will still produce its own (less-friendly) error.
-	}
-
-	// 1. Ensure the webroot dir certbot uses for HTTP-01 exists.
-	if err := os.MkdirAll("/var/www/certbot/.well-known/acme-challenge", 0o755); err != nil {
-		return fmt.Errorf("prepare webroot: %w", err)
-	}
-
-	// 1b. Write an nginx helper vhost for `mail.<domain>` on port 80 so
-	//     Let's Encrypt's HTTP-01 challenge finds the token. Without
-	//     this, nginx has no `server_name mail.<domain>` block — the
-	//     panel vhost rejects unmatched Host: headers with 404, and
-	//     customer-domain vhosts only know <domain> + www.<domain>.
-	//     LE's GET hits "Invalid response: 404" and certbot exits.
-	//
-	//     The helper vhost stays in place after issuance — it serves
-	//     ACME renewals on the same path (no manual step on each
-	//     renewal) and 301-redirects everything else to https://, so
-	//     visitors who type http://mail.<domain> in a browser land on
-	//     a sane HTTPS endpoint instead of a 404.
-	if err := writeMailHelperVhost(mailHost); err != nil {
-		return fmt.Errorf("write mail.<domain> helper vhost: %w", err)
-	}
-	if err := run("nginx", "-t"); err != nil {
-		return fmt.Errorf("nginx -t failed after writing mail-helper vhost: %w", err)
-	}
-	if err := run("systemctl", "reload", "nginx"); err != nil {
-		return fmt.Errorf("nginx reload: %w", err)
-	}
-
-	// 2. Issue (or renew) the cert. --cert-name pins the cert lineage
-	//    to mail.<domain> so renewals stay isolated from the website
-	//    cert. Certbot is idempotent — already-fresh certs are a no-op.
-	fmt.Printf("→ certbot certonly --webroot -d %s\n", mailHost)
-	if err := run("certbot", "certonly", "--webroot",
-		"-w", "/var/www/certbot",
-		"--cert-name", mailHost,
-		"-d", mailHost,
-		"--non-interactive", "--agree-tos",
-		"-m", email,
-	); err != nil {
-		return fmt.Errorf("certbot failed for %s — verify the A record for %s points at this server and port 80 is reachable: %w", mailHost, mailHost, err)
-	}
-	// certPath / keyPath already declared at the top of this function
-	// (fast-path early-return uses the same paths). Reuse them here.
-
-	// 3. Postfix SNI dispatch. tls_server_sni_maps reads a hash:map
-	//    keyed on the SNI hostname; value is `<cert>,<key>`.
-	if err := postfixSNIUpsert(mailHost, certPath, keyPath); err != nil {
-		return fmt.Errorf("postfix sni: %w", err)
-	}
-
-	// 4. Dovecot SNI dispatch. local_name { <host> { ssl_cert ssl_key } }
-	//    blocks select the per-host cert at TLS handshake time. We
-	//    accumulate them in a single file (99-panel-mail-sni.conf)
-	//    so re-issues stay confined to one append point.
-	if err := dovecotSNIUpsert(mailHost, certPath, keyPath); err != nil {
-		return fmt.Errorf("dovecot sni: %w", err)
-	}
-
-	// 5. Reload — both daemons pick up the new map / config without
-	//    a full restart.
-	//
-	//    CRITICAL: postmap -F. The `-F` (file-content) flag tells
-	//    postmap that the map's value column is a comma-separated
-	//    list of file paths whose contents should be read in and
-	//    embedded base64-encoded into the .db. This is the format
-	//    `tls_server_sni_maps` actually expects — without -F, Postfix
-	//    treats the literal "/etc/letsencrypt/live/.../fullchain.pem,
-	//    .../privkey.pem" as base64-encoded data and fails with
-	//    "malformed BASE64 value".
-	fmt.Println("→ reloading postfix")
-	if err := run("postmap", "-F", "hash:/etc/postfix/sni-map"); err != nil {
-		return fmt.Errorf("postmap -F: %w", err)
-	}
-	if err := run("systemctl", "reload", "postfix"); err != nil {
-		return fmt.Errorf("postfix reload: %w", err)
-	}
-	fmt.Println("→ reloading dovecot")
-	if err := run("systemctl", "reload", "dovecot"); err != nil {
-		return fmt.Errorf("dovecot reload: %w", err)
-	}
-
-	// 6. Renewal hook. certbot auto-renews the cert via its system
-	//    timer, but the renewed PEM has to be re-embedded into the
-	//    Postfix SNI map (base64 contents change) and Dovecot needs
-	//    a reload to pick up new key material. Drop a deploy hook
-	//    that runs both — certbot's renewal-hooks/deploy/* scripts
-	//    are invoked AFTER a successful renewal.
-	if err := writeMailSSLRenewHook(); err != nil {
-		// Non-fatal: cert is issued and live. The hook is for
-		// future renewals; if we can't write it, the operator just
-		// needs to re-run `bzpanel mail-ssl` after renewals.
-		fmt.Printf("  ! couldn't install renewal hook (%v); re-run bzpanel mail-ssl after each renewal\n", err)
-	}
-
-	fmt.Println()
-	fmt.Println("✓ mail SSL configured for", mailHost)
-	fmt.Println("  Postfix + Dovecot will now serve a Let's Encrypt cert when clients")
-	fmt.Println("  connect with SNI=" + mailHost + ". Strict clients (Gmail / Outlook 365)")
-	fmt.Println("  should now accept credentials and authenticate normally.")
-	fmt.Println("  Username for IMAP/SMTP: the FULL email address (e.g., user@" + domain + ").")
-	return nil
-}
-
-// postfixSNIUpsert appends or refreshes a `tls_server_sni_maps` entry
-// for `host` and ensures the postconf wiring is in place.
-//
-// CRITICAL value-column order: PRIVATE KEY first, then certificate
-// chain. Postfix's SNI loader requires this; with cert-first it
-// rejects the row at handshake time with
-//     warning: error loading chain from SNI data for <host>: key not first
-//     warning: aborting TLS handshake
-// — silently dropping the connection. The format is:
-//
-//	mail.example.com /etc/letsencrypt/live/mail.example.com/privkey.pem,/etc/letsencrypt/live/mail.example.com/fullchain.pem
-//
-// One line per host. Postfix's hash table holds thousands of these
-// without measurable lookup cost, so the file just grows additively.
-func postfixSNIUpsert(host, cert, key string) error {
-	const sniFile = "/etc/postfix/sni-map"
-	// Key path first, then full-chain path. Reversed in v3.0.38 from
-	// the v3.0.34 "cert,key" order which Postfix rejected.
-	value := key + "," + cert
-	line := host + " " + value
-
-	// Read existing file (best-effort — empty file is fine).
-	b, _ := os.ReadFile(sniFile)
-	src := string(b)
-
-	out := []string{}
-	replaced := false
-	for _, ln := range strings.Split(src, "\n") {
-		t := strings.TrimSpace(ln)
-		if t == "" {
-			continue
-		}
-		fields := strings.Fields(t)
-		if len(fields) > 0 && fields[0] == host {
-			// Replace the existing entry so renewed paths stay accurate.
-			out = append(out, line)
-			replaced = true
-			continue
-		}
-		out = append(out, ln)
-	}
-	if !replaced {
-		out = append(out, line)
-	}
-	body := strings.Join(out, "\n") + "\n"
-	if err := os.WriteFile(sniFile, []byte(body), 0o644); err != nil {
-		return err
-	}
-
-	// Ensure Postfix is told to read the map. postconf is idempotent
-	// — re-setting an already-correct value is a no-op.
-	if err := run("postconf", "-e",
-		"tls_server_sni_maps=hash:"+sniFile,
-		"smtpd_tls_chain_files=", // empty so per-SNI cert wins
-	); err != nil {
-		return err
-	}
-	return nil
-}
-
-// dovecotSNIUpsert maintains a single conf.d/99-panel-mail-sni.conf
-// file with one `local_name { <host> { ... } }` block per provisioned
-// mail domain. Idempotent — replacing an existing block instead of
-// appending duplicates.
-func dovecotSNIUpsert(host, cert, key string) error {
-	const sniConf = "/etc/dovecot/conf.d/99-panel-mail-sni.conf"
-	header := "# Managed by Betazen Server Panel — do not hand-edit.\n# One local_name block per mail.<domain> with its own LE cert.\n# Updated by `bzpanel mail-ssl <domain>`.\n\n"
-
-	b, _ := os.ReadFile(sniConf)
-	src := string(b)
-	if !strings.HasPrefix(src, "# Managed by Betazen Server Panel") {
-		// Fresh file — start with our header.
-		src = header
-	}
-
-	// Parse out any existing block for this host. local_name blocks
-	// are line-delimited with brace nesting; a regex-free split on the
-	// `local_name <host> {` opener is enough for our shape.
-	openTag := "local_name " + host + " {"
-	if idx := strings.Index(src, openTag); idx >= 0 {
-		// Find matching closing brace by walking the rest of the
-		// string. Our blocks are always shallow (one level of
-		// nesting under local_name), so a simple counter works.
-		rest := src[idx:]
-		depth := 0
-		end := -1
-		for i := 0; i < len(rest); i++ {
-			switch rest[i] {
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					end = i
-					break
-				}
-			}
-			if end >= 0 {
-				break
-			}
-		}
-		if end > 0 {
-			src = src[:idx] + src[idx+end+1:]
-			src = strings.TrimRight(src, "\n") + "\n\n"
-		}
-	}
-
-	block := fmt.Sprintf(`local_name %s {
-  ssl_cert = <%s
-  ssl_key  = <%s
-}
-`, host, cert, key)
-
-	out := strings.TrimRight(src, "\n") + "\n\n" + block
-	return os.WriteFile(sniConf, []byte(out), 0o644)
-}
-
-// writeMailHelperVhost lays down an nginx server block on port 80 for
-// `mail.<domain>`. Two responsibilities:
-//
-//  1. Serve `/.well-known/acme-challenge/*` from `/var/www/certbot`
-//     so Let's Encrypt's HTTP-01 challenge succeeds (now and on every
-//     renewal — certbot's renewal cron hits the same path).
-//  2. 301 everything else to `https://mail.<domain>` so a human typing
-//     `http://mail.<domain>` in a browser lands somewhere sane instead
-//     of a 404.
-//
-// Idempotent: re-running on an already-configured host overwrites the
-// file with the same content, so cert renewals don't accumulate cruft.
-// File path is `/etc/nginx/sites-available/mail-<domain>`, symlinked
-// into `sites-enabled` so Debian/Ubuntu's stock include picks it up.
-func writeMailHelperVhost(mailHost string) error {
-	body := fmt.Sprintf(`# Managed by bzpanel — do not hand-edit; run `+"`"+`bzpanel mail-ssl <domain>`+"`"+`.
-# Lets Encrypt HTTP-01 + 301-to-HTTPS for %s.
-server {
-    listen 80;
-    listen [::]:80;
-    server_name %s;
-
-    location ^~ /.well-known/acme-challenge/ {
-        root /var/www/certbot;
-        default_type "text/plain";
-        allow all;
-    }
-
-    location / {
-        return 301 https://$host$request_uri;
-    }
-}
-`, mailHost, mailHost)
-
-	available := "/etc/nginx/sites-available/mail-" + mailHost
-	enabled := "/etc/nginx/sites-enabled/mail-" + mailHost
-
-	if err := os.WriteFile(available, []byte(body), 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", available, err)
-	}
-	// Idempotent symlink — Lstat guards against re-creating an
-	// existing valid symlink and against accidentally pointing the
-	// symlink at a different target if one of the paths changes
-	// later.
-	if _, err := os.Lstat(enabled); os.IsNotExist(err) {
-		if err := os.Symlink(available, enabled); err != nil {
-			return fmt.Errorf("symlink %s -> %s: %w", enabled, available, err)
-		}
-	}
-	return nil
-}
-
-// cmdMailSSLSweep walks every panel-tracked domain and runs mail-ssl
-// for each. Designed to be cron-safe: idempotent (already-wired
-// domains hit the fast-path early-return), skips domains whose
-// public DNS for mail.<domain> doesn't resolve to this server (the
-// pre-flight check inside cmdMailSSL handles that with a clear
-// error), and never blocks for long because cmdMailSSL itself is
-// fast on the steady-state path.
-//
-// Why a sweep is necessary: when an operator adds a new domain in
-// the panel, the panel writes mail.<domain> A record into pdns
-// immediately, but PUBLIC resolvers haven't seen it yet — the SOA
-// TTL controls propagation, typically 1 hour. So a synchronous
-// mail-ssl call right after domain create would fail the DNS
-// pre-flight on a cold cache. The sweep catches up over time:
-// cron runs it hourly; whenever public DNS lights up for a
-// domain, the next sweep pass wires mail-ssl for it. Operator
-// intervention is no longer needed.
-//
-// Reports a summary count at the end. Per-domain failures don't
-// abort the sweep — every domain gets its own attempt.
-func cmdMailSSLSweep() error {
-	cfg := config.Load()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	db, err := database.Connect(cfg)
 	if err != nil {
 		return fmt.Errorf("mongo connect: %w", err)
 	}
 	defer database.Disconnect()
-
-	cur, err := db.Collection("domains").Find(ctx, bson.M{})
+	encKey, err := crypto.LoadKey(cfg.AppEncryptionKey)
 	if err != nil {
-		return fmt.Errorf("list domains: %w", err)
+		return fmt.Errorf("APP_ENCRYPTION_KEY: %w", err)
 	}
-	defer cur.Close(ctx)
+	cfSvc := services.NewCloudflareService(db, encKey)
+	cfSvc.SetAPIBase(cfg.CloudflareAPIBase)
+	shared := services.NewConfigService(db, cfg.JWTSecret).GetMailHostname(ctx)
 
-	var domains []string
-	for cur.Next(ctx) {
-		var d struct {
-			Domain string `bson:"domain"`
-		}
-		if cur.Decode(&d) == nil && d.Domain != "" {
-			domains = append(domains, d.Domain)
-		}
+	rep, err := services.RetireLegacyMailHosts(ctx, db, cfSvc, shared, false)
+	if err != nil {
+		return err
 	}
-	fmt.Printf("→ %d domains to scan\n", len(domains))
-
-	var (
-		alreadyWired int
-		newlyWired   int
-		dnsNotReady  int
-		failed       int
-	)
-	for _, domain := range domains {
-		// Skip apex domains where mail. would be silly (e.g. itself
-		// has 'mail.' prefix). The cleanest filter: skip any domain
-		// that already starts with 'mail.' OR is itself a label
-		// pattern that doesn't make sense for mail-SSL. For now
-		// just skip mail.* domains; everything else gets a try.
-		if strings.HasPrefix(domain, "mail.") {
-			continue
-		}
-		mailHost := "mail." + domain
-		certPath := fmt.Sprintf("/etc/letsencrypt/live/%s/fullchain.pem", mailHost)
-		// If cert already exists, the fast-path inside cmdMailSSL
-		// will just re-assert the SNI wiring (cheap; no network).
-		if fi, statErr := os.Stat(certPath); statErr == nil && fi.Size() > 0 {
-			if err := cmdMailSSL([]string{domain}); err == nil {
-				alreadyWired++
-			} else {
-				failed++
-				fmt.Printf("  ! %s: re-wire failed: %v\n", domain, err)
-			}
-			continue
-		}
-		// No cert yet — try the full path. cmdMailSSL's DNS
-		// pre-flight will refuse if public DNS isn't ready; we
-		// classify that as "not yet ready" rather than a failure.
-		err := cmdMailSSL([]string{domain})
-		if err == nil {
-			newlyWired++
-			fmt.Printf("  + wired mail SSL for %s\n", domain)
-		} else if strings.Contains(err.Error(), "public DNS") {
-			dnsNotReady++
-		} else {
-			failed++
-			fmt.Printf("  ! %s: %v\n", domain, err)
-		}
+	printMailHostReport(rep)
+	if len(rep.Changes) == 0 && len(rep.Certs) == 0 {
+		fmt.Println("✓ nothing left of the per-domain mail hosts; mail uses", rep.SharedHost)
+		return nil
 	}
-
-	fmt.Println()
-	fmt.Println("─── mail-ssl sweep summary ───")
-	fmt.Printf("  already-wired (re-asserted) : %d\n", alreadyWired)
-	fmt.Printf("  newly wired                 : %d\n", newlyWired)
-	fmt.Printf("  skipped (DNS not ready yet) : %d\n", dnsNotReady)
-	fmt.Printf("  failures                    : %d\n", failed)
+	if !apply {
+		fmt.Println("Nothing was changed. Run again with --apply to remove them.")
+		return nil
+	}
+	blob, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	backup := fmt.Sprintf("/root/bzpanel-mail-hosts-%d.json", time.Now().Unix())
+	if err := os.WriteFile(backup, blob, 0o600); err != nil {
+		return fmt.Errorf("could not save a copy first, so nothing was changed: %w", err)
+	}
+	done, err := services.RetireLegacyMailHosts(ctx, db, cfSvc, shared, true)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\n✓ %d record change(s), %d certificate/SNI host(s) removed; record list saved in %s\n", len(done.Changes), len(done.Certs), backup)
+	if done.RecordBackup != "" {
+		fmt.Println("  copy of the records as they were:", done.RecordBackup)
+	}
+	if done.CertBackup != "" {
+		fmt.Println("  copy of the certificates and SNI files:", done.CertBackup)
+	}
+	for _, e := range done.Errors {
+		fmt.Println("  !", e)
+	}
+	if len(done.Errors) > 0 {
+		return fmt.Errorf("%d step(s) failed, see above", len(done.Errors))
+	}
 	return nil
 }
 
-// writeMailSSLRenewHook drops a script into certbot's deploy-hooks
-// directory so that every successful cert renewal automatically:
-//
-//   1. re-runs `postmap -F hash:/etc/postfix/sni-map` — the SNI map
-//      embeds the PEM contents base64-encoded; renewed certs have new
-//      bytes, so the .db has to be rebuilt. Without this, Postfix
-//      keeps serving the OLD (now-expired) cert until someone
-//      manually re-runs `bzpanel mail-ssl <domain>`.
-//   2. reloads postfix + dovecot so both daemons pick up the new
-//      key material.
-//
-// certbot runs every renewal-hooks/deploy/* script after a successful
-// renewal of ANY cert. We don't gate on which cert renewed because the
-// postmap rebuild + reloads are cheap — running them on every renewal
-// (web, mail, panel) is harmless and keeps the logic trivial.
-//
-// Idempotent: re-writes the file with identical content on every
-// invocation. Path: /etc/letsencrypt/renewal-hooks/deploy/bzpanel-mail-sni.sh.
-func writeMailSSLRenewHook() error {
-	const hookDir = "/etc/letsencrypt/renewal-hooks/deploy"
-	const hookPath = hookDir + "/bzpanel-mail-sni.sh"
-	if err := os.MkdirAll(hookDir, 0o755); err != nil {
-		return err
+func printMailHostReport(rep *services.LegacyMailReport) {
+	fmt.Printf("Shared mail host: %s\n", rep.SharedHost)
+	fmt.Printf("Per-domain mail hosts found: %d\n", len(rep.Hosts))
+	for _, c := range rep.Changes {
+		line := fmt.Sprintf("  %-10s %-6s %-5s %-44s %s", c.Where, c.Action, c.Type, c.Name, c.From)
+		if c.To != "" {
+			line += "  →  " + c.To
+		}
+		fmt.Println(line)
 	}
-	body := `#!/bin/sh
-# Managed by bzpanel — do not hand-edit. Runs after every certbot deploy
-# (renewal or first issuance). Rebuilds the Postfix SNI map and reloads
-# Postfix + Dovecot so the renewed cert is served on the next connection.
-set -e
-if [ -f /etc/postfix/sni-map ]; then
-    postmap -F hash:/etc/postfix/sni-map || true
-    systemctl reload postfix || true
-fi
-if [ -f /etc/dovecot/conf.d/99-panel-mail-sni.conf ]; then
-    systemctl reload dovecot || true
-fi
-`
-	return os.WriteFile(hookPath, []byte(body), 0o755)
+	for _, c := range rep.Certs {
+		var what []string
+		for _, w := range []struct {
+			on   bool
+			name string
+		}{{c.Cert, "certificate"}, {c.Postfix, "postfix SNI"}, {c.Dovecot, "dovecot SNI"}, {c.Vhost, "nginx helper"}} {
+			if w.on {
+				what = append(what, w.name)
+			}
+		}
+		fmt.Printf("  server     delete %-44s %s\n", c.Host, strings.Join(what, ", "))
+	}
+	for _, e := range rep.Errors {
+		fmt.Println("  !", e)
+	}
+	fmt.Printf("%d record change(s), %d certificate/SNI host(s)\n", len(rep.Changes), len(rep.Certs))
 }
 
 // dedupePasswdFile rewrites `path` so only the LAST line for each key

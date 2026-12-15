@@ -862,19 +862,6 @@ func DiscoverDNSZones(ctx context.Context, host string, port int, user, pass str
 	return parseLines(result.Output), nil
 }
 
-// MailHostFor returns the canonical mail.<domain> hostname for a domain,
-// stripping any pre-existing leading "mail." first so repeated migration
-// passes can't compound the prefix into mail.mail.mail.<domain>. The
-// recursion was a real production bug: DiscoverSSLDomains lists cert
-// lineage directory names (which already include mail.<x>), and an
-// unguarded "mail."+domain turned each into mail.mail.<x> on the next
-// migration, then mail.mail.mail.<x>, and so on.
-func MailHostFor(domain string) string {
-	d := strings.ToLower(strings.TrimSuffix(domain, "."))
-	d = strings.TrimPrefix(d, "mail.")
-	return "mail." + d
-}
-
 // DiscoverSSLDomains lists domains that have SSL certificates on the source.
 //
 // Cert lineage directory names are NOT all website primaries: certbot
@@ -882,9 +869,8 @@ func MailHostFor(domain string) string {
 // reuse a lineage leave numbered duplicates (<domain>-0001..-NNNN). Both
 // must be excluded — feeding them back as primary "domains" is what drove
 // the mail.mail.<x> recursion and re-propagated the -NNNN junk on every
-// migration. The mail cert for a real domain still rides along with its
-// parent in the per-domain transfer loop (see MailHostFor), so dropping
-// mail.* here loses no coverage.
+// migration. mail.* certificates are not transferred at all since v3.1.311:
+// mail clients use the shared mail host.
 func DiscoverSSLDomains(ctx context.Context, host string, port int, user, pass string) ([]string, error) {
 	cmd := `{
 		ls /etc/letsencrypt/live/ 2>/dev/null;
@@ -1061,15 +1047,9 @@ func ExportSSLFromRemote(ctx context.Context, host string, port int, user, pass,
 	// pull renewal/<domain>.conf so `certbot renew` works without
 	// re-issuing.
 	remoteTmp := fmt.Sprintf("/tmp/transfer-ssl-%s.tar.gz", domain)
-	// Tar both the regular cert (live/<domain>) AND the mail-server cert
-	// (live/mail.<domain>) if it exists. Pre-3.0.39 only the regular cert
-	// rode along, leaving the destination without its `mail.<domain>` LE
-	// cert + the SNI map / dovecot config that depend on it. After
-	// transfer the operator had to manually re-run `bzpanel mail-ssl`
-	// per domain. Now they ride in the same tar; --ignore-failed-read
-	// + redirecting tar's stderr means a missing mail.<domain> path
-	// is silently fine.
-	mailHost := MailHostFor(domain)
+	// The site's certificate only. The per-domain mail.<domain> certificate
+	// that used to ride along is retired (v3.1.311): mail clients use the
+	// shared mail host, whose certificate the destination issues itself.
 	// NOTE the deliberate absence of tar's -h/--dereference (removed in
 	// v3.1.177). With -h, tar archives the FILES the live/ symlinks point at
 	// instead of the symlinks themselves, so every
@@ -1088,11 +1068,9 @@ func ExportSSLFromRemote(ctx context.Context, host string, port int, user, pass,
 	// though the certs and configs are all present.
 	tarCmd := fmt.Sprintf(
 		"tar -czf %s -C /etc/letsencrypt --ignore-failed-read "+
-			"live/%s archive/%s renewal/%s.conf "+
 			"live/%s archive/%s renewal/%s.conf accounts 2>/dev/null",
 		shellSingleQuote(remoteTmp),
 		shellSingleQuote(domain), shellSingleQuote(domain), shellSingleQuote(domain),
-		shellSingleQuote(mailHost), shellSingleQuote(mailHost), shellSingleQuote(mailHost),
 	)
 	if _, err := SSHCommand(ctx, host, port, user, pass, tarCmd); err != nil {
 		return fmt.Errorf("remote tar ssl failed: %w", err)

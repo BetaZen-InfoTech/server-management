@@ -1064,13 +1064,20 @@ func main() {
 		}
 	}()
 
-	// What a server move leaves behind, once a day: certificates that can no longer
-	// renew, Cloudflare records of a former server, and nameserver addresses the
-	// registry still has for it (only reported — the registrar must change those).
+	// What a server move leaves behind, once a day: the old per-domain mail hosts,
+	// certificates that can no longer renew, Cloudflare records of a former server,
+	// and nameserver addresses the registry still has for it (only reported — the
+	// registrar must change those).
 	go func() {
 		sweep := func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 			defer cancel()
+			if rep, err := services.RetireLegacyMailHosts(ctx, db, cloudflareService, configService.GetMailHostname(ctx), true); err != nil {
+				log.Warn().Err(err).Msg("old mail.<domain> hosts: not checked")
+			} else if len(rep.Changes)+len(rep.Certs) > 0 || len(rep.Errors) > 0 {
+				log.Info().Strs("hosts", rep.Hosts).Int("records", len(rep.Changes)).Int("certs", len(rep.Certs)).
+					Str("cert_backup", rep.CertBackup).Str("record_backup", rep.RecordBackup).Strs("errors", rep.Errors).Msg("old mail.<domain> hosts removed")
+			}
 			if n, err := cloudflareService.FixFormerServerRecords(ctx); err != nil {
 				log.Warn().Err(err).Msg("former server records: not all could be checked")
 			} else if n > 0 {

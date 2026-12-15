@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/betazeninfotech/mail-suite/internal/config"
@@ -89,6 +90,25 @@ func (c *BetazenPanelClient) AddDNSRecord(ctx context.Context, domain, name, rec
 	return c.do(ctx, http.MethodPost,
 		fmt.Sprintf("/api/v1/cpanel/dns/%s/records", url.PathEscape(domain)),
 		addRecordReq{Name: name, Type: recordType, TTL: ttl, Value: value}, nil)
+}
+
+// defaultMailHost is the panel's built-in shared mail host.
+const defaultMailHost = "mailmx.betazeninfotech.com"
+
+// MailHostname returns the panel's shared mail host (Server Settings → Mail
+// Hostname): every domain's MX points at it and every mail client connects to it.
+func (c *BetazenPanelClient) MailHostname(ctx context.Context) string {
+	var out struct {
+		Data struct {
+			MailHostname string `json:"mail_hostname"`
+		} `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/cpanel/email/mail-hostname", nil, &out); err == nil {
+		if h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(out.Data.MailHostname), ".")); h != "" {
+			return h
+		}
+	}
+	return defaultMailHost
 }
 
 func (c *BetazenPanelClient) SetupDKIM(ctx context.Context, domain string) error {

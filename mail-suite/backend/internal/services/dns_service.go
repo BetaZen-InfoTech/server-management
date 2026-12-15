@@ -35,7 +35,8 @@ func NewDNSService(cfg *config.Config, panel *BetazenPanelClient) *DNSService {
 }
 
 // EnableMail upserts the canonical mail records for a domain via the Betazen panel.
-// Records: MX, A (mail.<domain>), TXT SPF, TXT DKIM, TXT DMARC.
+// Records: MX (the panel's shared mail host), TXT SPF, TXT DKIM, TXT DMARC. No
+// mail.<domain> record: the per-domain mail host was retired in panel v3.1.311.
 func (s *DNSService) EnableMail(ctx context.Context, domain string) (*DNSStatus, error) {
 	domain = strings.TrimSpace(strings.ToLower(domain))
 	if domain == "" {
@@ -48,18 +49,14 @@ func (s *DNSService) EnableMail(ctx context.Context, domain string) (*DNSStatus,
 	// 1. Ensure DKIM key exists; the panel returns 200 if already set up.
 	_ = s.panel.SetupDKIM(ctx, domain)
 
-	mailHost := "mail." + domain
+	mailHost := s.panel.MailHostname(ctx)
 	records := []addRecordReq{
 		{Name: "@", Type: "MX", TTL: "300", Value: "10 " + mailHost + "."},
-		{Name: "mail", Type: "A", TTL: "300", Value: ""}, // panel resolves server IP itself
-		{Name: "@", Type: "TXT", TTL: "300", Value: "v=spf1 mx ~all"},
+		{Name: "@", Type: "TXT", TTL: "300", Value: "v=spf1 a:" + mailHost + " ~all"},
 		{Name: "_dmarc", Type: "TXT", TTL: "300", Value: "v=DMARC1; p=quarantine; rua=mailto:dmarc@" + domain + "; adkim=s; aspf=s"},
 		// DKIM TXT is created/managed by SetupDKIM above.
 	}
 	for _, r := range records {
-		if r.Type == "A" && r.Value == "" {
-			continue // panel populates server IP when value is empty
-		}
 		if err := s.panel.AddDNSRecord(ctx, domain, r.Name, r.Type, r.TTL, r.Value); err != nil {
 			return nil, fmt.Errorf("add %s record: %w", r.Type, err)
 		}
@@ -77,7 +74,10 @@ func (s *DNSService) Verify(ctx context.Context, domain string) (*DNSStatus, err
 	resolver := &net.Resolver{PreferGo: true}
 
 	out := &DNSStatus{Domain: domain}
-	mailHost := "mail." + domain
+	mailHost := defaultMailHost
+	if s.panel != nil && s.panel.Configured() {
+		mailHost = s.panel.MailHostname(ctx)
+	}
 
 	// MX
 	mx, _ := resolver.LookupMX(timeout, domain)
@@ -90,14 +90,14 @@ func (s *DNSService) Verify(ctx context.Context, domain string) (*DNSStatus, err
 		Type: "MX", Name: "@", Expected: mailHost + ".", Found: mxFound,
 		OK: strings.EqualFold(mxFound, mailHost+"."),
 	})
-	// A mail.<domain>
+	// The shared mail host itself must resolve.
 	ips, _ := resolver.LookupIP(timeout, "ip4", mailHost)
 	aFound := ""
 	if len(ips) > 0 {
 		aFound = ips[0].String()
 	}
 	out.Records = append(out.Records, DNSRecordStatus{
-		Type: "A", Name: "mail", Expected: "(server IP)", Found: aFound, OK: aFound != "",
+		Type: "A", Name: mailHost, Expected: "(server IP)", Found: aFound, OK: aFound != "",
 	})
 	// SPF
 	txts, _ := resolver.LookupTXT(timeout, domain)
@@ -109,7 +109,7 @@ func (s *DNSService) Verify(ctx context.Context, domain string) (*DNSStatus, err
 		}
 	}
 	out.Records = append(out.Records, DNSRecordStatus{
-		Type: "TXT", Name: "@ (SPF)", Expected: "v=spf1 mx ~all", Found: spfFound, OK: spfFound != "",
+		Type: "TXT", Name: "@ (SPF)", Expected: "v=spf1 a:" + mailHost + " ~all", Found: spfFound, OK: spfFound != "",
 	})
 	// DMARC
 	dtxts, _ := resolver.LookupTXT(timeout, "_dmarc."+domain)

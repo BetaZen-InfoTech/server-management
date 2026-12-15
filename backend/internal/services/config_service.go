@@ -2101,6 +2101,12 @@ func (s *ConfigService) ReassignServerIP(ctx context.Context, oldIP, newIP strin
 		} else {
 			summary["cloudflare_duplicates_removed"] = n
 		}
+		// The old per-domain mail.<domain> hosts would otherwise keep the old IP.
+		if rep, err := RetireLegacyMailHosts(ctx, s.db, s.cloudflare, s.GetMailHostname(ctx), true); err != nil {
+			summary["mail_hosts_error"] = err.Error()
+		} else {
+			summary["mail_hosts_removed"] = len(rep.Hosts)
+		}
 		// IPv6 sibling: repoint Cloudflare AAAA web origins too when we
 		// inferred a v6 pair above (dual-stack servers). No-op otherwise.
 		if oldIP6 != "" && newIP6 != "" {

@@ -181,14 +181,35 @@ func TestStaleServerIPs_SyncSweepAndCleanup(t *testing.T) {
 		t.Errorf("after clean-up: %v\nwant            %v", got, want)
 	}
 
-	// 2b. Once the panel runs the mail, the mail host follows the server too.
+	// 2b. A mail host is not moved: the per-domain mail host is retired instead.
 	ins(database.ColDNSRecords, bson.M{"zone_id": zone, "type": "MX", "name": "@", "value": "mailmx.example.net."})
-	add("example.com", a("mail.example.com", older), a("mail.example.com", old), a("gone.example.com", older))
-	if n, err := cf.FixFormerServerRecords(ctx); err != nil || n != 2 {
-		t.Errorf("fixed %d, %v; want 2", n, err)
+	mx := 10
+	add("example.com", a("mail.example.com", older), a("mail.example.com", old), a("gone.example.com", older),
+		mockCFRecord{Type: "MX", Name: "example.com", Content: "mail.example.com", Priority: &mx},
+		mockCFRecord{Type: "TXT", Name: "example.com", Content: "\"v=spf1 ip4:" + old + " ~all\""},
+		a("mail.other.example.com", other))
+	if n, err := cf.FixFormerServerRecords(ctx); err != nil || n != 0 {
+		t.Errorf("fixed %d, %v; want 0", n, err)
 	}
-	if got := aRecords(mock, "example.com"); !reflect.DeepEqual(got, map[string][]string{"mail.example.com": {now}, "gone.example.com": {older}}) {
-		t.Errorf("after the mail host fix: %v", got)
+	mailHostBackupDir = t.TempDir()
+	rep, err := RetireLegacyMailHosts(ctx, cf.db, cf, "mailmx.example.net", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(rep.Hosts, []string{"mail.example.com"}) {
+		t.Errorf("retired hosts %v", rep.Hosts)
+	}
+	if got := aRecords(mock, "example.com"); !reflect.DeepEqual(got, map[string][]string{"gone.example.com": {older}, "mail.other.example.com": {other}}) {
+		t.Errorf("after the retirement: %v", got)
+	}
+	if r := mock.findRec("example.com", "MX", "example.com"); r == nil || r.Content != "mailmx.example.net" || r.Priority == nil || *r.Priority != 10 {
+		t.Errorf("MX after the retirement: %+v", r)
+	}
+	if r := mock.findRec("example.com", "TXT", "example.com"); r == nil || r.Content != "\"v=spf1 a:mailmx.example.net ~all\"" {
+		t.Errorf("SPF after the retirement: %+v", r)
+	}
+	if again, _ := RetireLegacyMailHosts(ctx, cf.db, cf, "mailmx.example.net", false); len(again.Changes) != 0 {
+		t.Errorf("a second run still plans %+v", again.Changes)
 	}
 
 	// 3. The sweep itself, when the new IP is already there.
