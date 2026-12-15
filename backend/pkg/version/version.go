@@ -10071,9 +10071,12 @@ const (
 	//   reached DNS, and the running renewal brought some certificates back. The
 	//   files are now removed directly (after the backup), and lineages known only
 	//   by their renewal config or an empty folder are found too.
+	// 3.1.313 — a name that already has the right SPF loses the old one instead
+	//   of getting a second copy (Cloudflare refused that, and two SPF records
+	//   make SPF fail for every message). thewaapi.com and 14 subdomains had both.
 	Major = 3
 	Minor = 1
-	Patch = 312
+	Patch = 313
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

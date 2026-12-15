@@ -25,6 +25,8 @@ func TestLegacyMailHostsAndPlan(t *testing.T) {
 		{Type: "TXT", Name: "shop.example.com", Content: `"v=spf1 a:mail.shop.example.com include:_spf.google.com ~all"`},
 		{Type: "TXT", Name: "ext.example.com", Content: `"v=spf1 ip4:203.0.113.8 ~all"`},
 		{Type: "TXT", Name: "mail._domainkey.example.com", Content: `"v=DKIM1; k=rsa; p=abc"`},
+		{Type: "TXT", Name: "two.example.com", Content: `"v=spf1 a:mailmx.example.net ~all"`},
+		{Type: "TXT", Name: "two.example.com", Content: `"v=spf1 ip4:9.9.9.9 ~all"`},
 	}}
 	hosts := legacyMailHosts(z, "mailmx.example.net", ours, map[string]bool{"mail.site.example.com": true})
 	want := map[string]bool{"mail.example.com": true, "mail.shop.example.com": true, "mail.alias.example.com": true}
@@ -44,6 +46,7 @@ func TestLegacyMailHostsAndPlan(t *testing.T) {
 		"update MX shop.example.com mailmx.example.net",
 		`update TXT example.com "v=spf1 a:mailmx.example.net ~all"`,
 		`update TXT shop.example.com "v=spf1 a:mailmx.example.net include:_spf.google.com ~all"`,
+		"delete TXT two.example.com ",
 	}
 	if !reflect.DeepEqual(got, wantPlan) {
 		t.Fatalf("plan:\n%v\nwant\n%v", got, wantPlan)

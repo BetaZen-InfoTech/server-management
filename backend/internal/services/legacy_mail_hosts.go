@@ -159,10 +159,16 @@ func rewriteMailSPF(value, shared string, ours, hosts map[string]bool) (string, 
 // planMailHostRetire works out the changes for one zone, given every retired
 // host of every zone (a subdomain zone can point its MX at the parent's host).
 func planMailHostRetire(z zoneRecords, shared string, ours, hosts map[string]bool) []MailHostChange {
-	hasShared := map[string]bool{}
+	hasShared, txt := map[string]bool{}, map[string]bool{}
+	txtKey := func(name, v string) string {
+		return name + "|" + strings.ToLower(strings.Trim(strings.TrimSpace(v), "\""))
+	}
 	for _, r := range z.Recs {
 		if strings.EqualFold(r.Type, "MX") && recordTarget("MX", r.Content) == shared {
 			hasShared[r.Name] = true
+		}
+		if strings.EqualFold(r.Type, "TXT") {
+			txt[txtKey(r.Name, r.Content)] = true
 		}
 	}
 	var out []MailHostChange
@@ -183,7 +189,14 @@ func planMailHostRetire(z zoneRecords, shared string, ours, hosts map[string]boo
 			}
 		case t == "TXT":
 			if next, ok := rewriteMailSPF(r.Content, shared, ours, hosts); ok {
-				add(r, "update", next)
+				// Two SPF records make SPF fail: when the right one is already
+				// there, the old one goes.
+				if k := txtKey(r.Name, next); txt[k] {
+					add(r, "delete", "")
+				} else {
+					txt[k] = true
+					add(r, "update", next)
+				}
 			}
 		}
 	}
