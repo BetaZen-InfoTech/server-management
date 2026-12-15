@@ -10074,9 +10074,29 @@ const (
 	// 3.1.313 — a name that already has the right SPF loses the old one instead
 	//   of getting a second copy (Cloudflare refused that, and two SPF records
 	//   make SPF fail for every message). thewaapi.com and 14 subdomains had both.
+	//
+	// 3.1.314 — a subdomain "got no DNS": its parent domain had been added again
+	//   after a server move as a zone of the panel's own, while its nameservers
+	//   are at Cloudflare (in the panel's account). Records written for it stayed
+	//   on this server, the old server's A record stayed live beside the new one
+	//   (404 / time-outs), and the certificate request failed and was never
+	//   repeated.
+	//   - LinkCloudflareZone (cloudflare_adopt.go): a zone whose live nameservers
+	//     are the pair of its zone in the panel's Cloudflare account is linked to
+	//     it. The panel first takes over Cloudflare's records where the two
+	//     differ (copy saved under /var/backups/bzpanel), so linking never changes
+	//     live DNS; then the records only the panel has are sent. Runs when a
+	//     domain is added without Cloudflare chosen, and once a day. Skipped: a
+	//     zone in another Cloudflare account, on the panel's nameservers, or with
+	//     Cloudflare turned off for the domain.
+	//   - `bzpanel cf-link [<domain>] [--apply]`: the same by hand; with a linked
+	//     domain it shows where the panel and Cloudflare differ.
+	//   - ProjectService.IssueMissingCerts: once a day, an app domain without a
+	//     certificate that now reaches this server gets one and HTTPS is turned
+	//     on. Reachability is tested first with a file in the challenge folder.
 	Major = 3
 	Minor = 1
-	Patch = 313
+	Patch = 314
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

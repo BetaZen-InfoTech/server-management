@@ -47,6 +47,8 @@ type DomainService struct {
 	// background. The callback still checks that Cloudflare is enabled/configured
 	// and not disabled for this domain. nil = no Cloudflare hook.
 	cloudflareAutoConnect func(domain string)
+	// cloudflareDetect: see SetCloudflareDetect. nil = no detection.
+	cloudflareDetect func(domain string)
 	// defaultDNSProvider returns the operator's global "Default DNS Provider"
 	// setting ("cloudflare"|"powerdns"), used when a create request omits
 	// dns_provider. nil (or "") falls back to PowerDNS — the product default.
@@ -63,6 +65,12 @@ type DomainService struct {
 func (s *DomainService) SetCloudflareAutoConnect(fn func(domain string)) {
 	s.cloudflareAutoConnect = fn
 }
+
+// SetCloudflareDetect wires the hook that is called (fire-and-forget) with the
+// zone of a new domain that was NOT put on Cloudflare. It links the zone when
+// the domain's nameservers turn out to be at Cloudflare in the panel's account,
+// so its records do not stay on this server only. See LinkCloudflareZone.
+func (s *DomainService) SetCloudflareDetect(fn func(domain string)) { s.cloudflareDetect = fn }
 
 // SetDefaultDNSProviderResolver wires the resolver for the global "Default DNS
 // Provider" setting, consulted when a create request omits dns_provider.
@@ -958,6 +966,10 @@ func (s *DomainService) Create(ctx context.Context, req *models.CreateDomainRequ
 		if s.cloudflareAutoConnect != nil && !req.SkipCloudflare {
 			go s.cloudflareAutoConnect(zoneTarget)
 		}
+	} else if s.cloudflareDetect != nil && !req.SkipCloudflare {
+		// The zone is the panel's own, but the domain may really be served from
+		// Cloudflare: then nothing written here would reach the internet.
+		go s.cloudflareDetect(zoneTarget)
 	}
 
 	return &domain, nil

@@ -148,6 +148,8 @@ func main() {
 		err = cmdReassignIP(args)
 	case "cf-relink", "reconnect-cloudflare", "cloudflare-relink", "relink-cloudflare":
 		err = cmdCFRelink(args)
+	case "cf-link", "cloudflare-link", "link-cloudflare":
+		err = cmdCFLink(args)
 	case "reconcile", "reconcile-providers", "dns-reconcile", "fix-providers":
 		err = cmdReconcileProviders()
 	case "heal-tenants", "fix-tenants", "tenant-heal":
@@ -337,6 +339,17 @@ Commands:
                              'reassign-ip' can repoint the live CF origins.
                              Metadata-only, moves no traffic, idempotent.
                              Aliases: reconnect-cloudflare, cloudflare-relink.
+  cf-link [<domain>]         Find zones that are really served from Cloudflare
+                             (nameservers there, zone in this panel's Cloudflare
+                             account) but are not linked to it, so nothing the
+                             panel writes for them reaches the internet. Lists
+                             them and the records the panel would take over from
+                             Cloudflare; --apply links them, after saving a copy
+                             under /var/backups/bzpanel. Live DNS is not changed.
+                             With a domain that is already linked: shows where the
+                             panel and Cloudflare differ; --apply takes over
+                             Cloudflare's values. The panel does this itself when
+                             a domain is added and once a day.
   reconcile                  Correct dns_zones.provider for every zone to match
                              where its registrar nameservers ACTUALLY point now
                              (panel NS -> powerdns, Cloudflare NS -> cloudflare).
@@ -3359,6 +3372,98 @@ func cmdCFRelink(_ []string) error {
 	fmt.Println("  origins from the old server IP to the new one, now run:")
 	fmt.Println("    bzpanel reassign-ip <old-ip> <new-ip>")
 	return nil
+}
+
+// cmdCFLink lists (and with --apply links) the zones that are served from
+// Cloudflare but that the panel still treats as its own. See LinkCloudflareZone.
+func cmdCFLink(args []string) error {
+	apply := false
+	domain := ""
+	for _, a := range args {
+		switch {
+		case a == "--apply":
+			apply = true
+		case strings.HasPrefix(a, "-"):
+			return fmt.Errorf("cf-link: unknown option %s", a)
+		default:
+			domain = a
+		}
+	}
+	cfg := config.Load()
+	db, err := database.Connect(cfg)
+	if err != nil {
+		return fmt.Errorf("connect mongo: %w", err)
+	}
+	defer func() { _ = db.Client().Disconnect(context.Background()) }()
+	encKey, kerr := crypto.LoadKey(cfg.AppEncryptionKey)
+	if kerr != nil {
+		return fmt.Errorf("cf-link: cannot load APP_ENCRYPTION_KEY (needed to read the stored Cloudflare token): %w", kerr)
+	}
+	cfSvc := services.NewCloudflareService(db, encKey)
+	cfSvc.SetAPIBase(cfg.CloudflareAPIBase)
+	dnsSvc := services.NewDNSService(db)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	var reps []services.CloudflareLinkReport
+	if domain != "" {
+		rep, err := services.LinkCloudflareZone(ctx, dnsSvc, cfSvc, domain, apply, true)
+		if err != nil {
+			return fmt.Errorf("cf-link: %w", err)
+		}
+		reps = append(reps, *rep)
+	} else if reps, err = services.LinkCloudflareZones(ctx, dnsSvc, cfSvc, apply); err != nil {
+		return fmt.Errorf("cf-link: %w (enable Cloudflare + enter the account token on Settings → Cloudflare first)", err)
+	}
+
+	fmt.Println()
+	if len(reps) == 0 {
+		fmt.Println("✓ every zone that is served from Cloudflare is linked to it")
+		return nil
+	}
+	changes := 0
+	for _, r := range reps {
+		switch {
+		case !r.OnCF:
+			fmt.Printf("  %s: not linked: %s\n", r.Domain, r.Reason)
+			continue
+		case r.Linked:
+			fmt.Printf("  %s: linked to its Cloudflare zone\n", r.Domain)
+		case r.Reason != "":
+			fmt.Printf("  %s: %s\n", r.Domain, r.Reason)
+		case apply:
+			fmt.Printf("  %s: Cloudflare's records taken over\n", r.Domain)
+		default:
+			fmt.Printf("  %s: served from Cloudflare\n", r.Domain)
+		}
+		for _, c := range r.Changes {
+			changes++
+			fmt.Printf("      %-7s %-5s %-28s panel: %s  ->  Cloudflare: %s\n", c.Action, c.Type, c.Name,
+				orDash(strings.Join(c.Panel, ", ")), orDash(strings.Join(c.Cloudflare, ", ")))
+		}
+		if r.Backup != "" {
+			fmt.Printf("      copy of the panel's records: %s\n", r.Backup)
+		}
+		for _, e := range r.Errors {
+			fmt.Printf("      ! %s\n", e)
+		}
+	}
+	fmt.Println()
+	if !apply {
+		fmt.Printf("%d record set(s) differ. Nothing was changed. Run again with --apply: the panel then takes\n", changes)
+		fmt.Println("over Cloudflare's values for them. Live DNS stays as it is.")
+		return nil
+	}
+	fmt.Println("✓ done. The panel sends its remaining records to Cloudflare at the next sync (Cloudflare → Sync).")
+	return nil
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 // cmdReconcileProviders corrects dns_zones.provider across every zone so it

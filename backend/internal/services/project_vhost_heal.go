@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/betazeninfotech/whm-cpanel-management/internal/agent"
@@ -173,4 +177,125 @@ func (s *ProjectService) issueMissingCert(proj *models.Project, svc *models.Proj
 	if err := s.reconcileVhostFor(ctx, proj, svc.Role, svc.PrimaryDomain, svc.AliasDomains, svc.PathPrefix, svc.Port, svc.BuildDir); err != nil {
 		fmt.Fprintf(os.Stderr, "[project %s] SSL for %s after repair: %v\n", proj.Slug, svc.PrimaryDomain, err)
 	}
+}
+
+// A first certificate request fails when the domain does not reach this server
+// yet: DNS not set, or a record of an old server still beside the new one. Until
+// now nothing tried again, so the site stayed without HTTPS (behind Cloudflare:
+// a 404 on https) until someone deployed it once more.
+
+// maxCertRetriesPerRun caps how many certificates one pass asks for.
+const maxCertRetriesPerRun = 5
+
+// acmeProbeClient fetches the test file the way Let's Encrypt would.
+var acmeProbeClient = &http.Client{Timeout: 12 * time.Second}
+
+// acmeReachable reports whether http://host/.well-known/acme-challenge/ reaches
+// this server's challenge folder from outside, by fetching a file placed there.
+// Let's Encrypt allows only a few failed requests per name, so nothing is asked
+// for a name that could not pass.
+func acmeReachable(ctx context.Context, root, host string) bool {
+	dir := filepath.Join(root, ".well-known", "acme-challenge")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false
+	}
+	token := "bzpanel-probe-" + primitive.NewObjectID().Hex()
+	path := filepath.Join(dir, token)
+	if err := os.WriteFile(path, []byte(token), 0o644); err != nil {
+		return false
+	}
+	defer os.Remove(path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+"/.well-known/acme-challenge/"+token, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := acmeProbeClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+	return resp.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == token
+}
+
+// IssueMissingCerts gets a certificate for every app domain that has none and
+// now reaches this server, and turns HTTPS on in its nginx config. The www name
+// is included only when it reaches this server too. Runs once a day.
+func (s *ProjectService) IssueMissingCerts(ctx context.Context) (issued, failed []string) {
+	cur, err := s.db.Collection(database.ColProjectServices).Find(ctx, bson.M{})
+	if err != nil {
+		return nil, nil
+	}
+	var svcs []models.ProjectService
+	if err := cur.All(ctx, &svcs); err != nil {
+		return nil, nil
+	}
+	for domain, sv := range selectAppDomains(svcs) {
+		if len(issued)+len(failed) >= maxCertRetriesPerRun || ctx.Err() != nil {
+			break
+		}
+		if agent.LetsEncryptCertExists(domain) {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(nginxEnabledDir, domain)); err != nil {
+			continue // not served here (yet): the deploy that adds it asks for the certificate
+		}
+		proj, err := s.loadProject(ctx, sv.ProjectID)
+		if err != nil {
+			continue
+		}
+		if !acmeReachable(ctx, agent.AcmeChallengeRoot, domain) {
+			continue
+		}
+		spec := s.buildMergedVhostSpec(ctx, proj.ID.Hex(), domain, sv.AliasDomains, sv.Role, sv.PathPrefix, sv.Port, sv.BuildDir)
+		if (spec.Root == "" && len(spec.Proxies) == 0) || staticServeMissingIndex(spec.Root, len(spec.Proxies) > 0) {
+			continue
+		}
+		var names []string
+		for _, a := range spec.Aliases {
+			if a != domain && acmeReachable(ctx, agent.AcmeChallengeRoot, a) {
+				names = append(names, a)
+			}
+		}
+		if s.issueCertAndEnableHTTPS(ctx, domain, names, spec) {
+			issued = append(issued, domain)
+		} else {
+			failed = append(failed, domain)
+		}
+	}
+	sort.Strings(issued)
+	sort.Strings(failed)
+	return issued, failed
+}
+
+func (s *ProjectService) issueCertAndEnableHTTPS(ctx context.Context, domain string, names []string, spec *agent.ProjectVhostSpec) bool {
+	lockRaw, _ := s.certLocks.LoadOrStore(domain, &sync.Mutex{})
+	lock := lockRaw.(*sync.Mutex)
+	lock.Lock()
+	defer lock.Unlock()
+	if agent.LetsEncryptCertExists(domain) {
+		return true
+	}
+	email := s.sslEmail
+	if email == "" {
+		email = "admin@" + domain
+	}
+	if err := agent.IssueLetsEncryptMulti(ctx, domain, names, email); err != nil {
+		fmt.Fprintf(os.Stderr, "[missing-cert] %s: %v\n", domain, err)
+		return false
+	}
+	old, _ := os.ReadFile(filepath.Join(nginxAvailableDir, domain))
+	spec.UseSSL = true
+	if err := agent.CreateProjectVhost(ctx, spec); err != nil {
+		fmt.Fprintf(os.Stderr, "[missing-cert] %s: certificate issued, but HTTPS could not be turned on: %v\n", domain, err)
+		// The writer removes the config nginx rejected: put the working one back.
+		if _, serr := os.Stat(filepath.Join(nginxAvailableDir, domain)); serr != nil && len(old) > 0 {
+			if os.WriteFile(filepath.Join(nginxAvailableDir, domain), old, 0o644) == nil {
+				agent.RunCommand(ctx, "ln", "-sf", filepath.Join(nginxAvailableDir, domain), filepath.Join(nginxEnabledDir, domain))
+				_ = agent.ReloadNginx(ctx)
+			}
+		}
+		return false
+	}
+	return true
 }

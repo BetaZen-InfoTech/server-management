@@ -186,6 +186,31 @@ func main() {
 			_, _ = cloudflareSyncService.StartAutoConnectDomain(bg, domain, primitive.NilObjectID, primitive.NilObjectID)
 		}
 	})
+	// A zone that is really served from Cloudflare (nameservers there, zone in the
+	// panel's account) but was created as the panel's own: link it, taking over
+	// Cloudflare's records first, then send what only the panel has. Used when a
+	// domain is added and once a day for the zones already here.
+	linkCloudflareZone := func(ctx context.Context, rep *services.CloudflareLinkReport) {
+		if rep == nil || !rep.Linked {
+			return
+		}
+		log.Info().Str("domain", rep.Domain).Int("records_taken_over", len(rep.Changes)).Str("backup", rep.Backup).
+			Strs("errors", rep.Errors).Msg("zone is served from Cloudflare: linked to its Cloudflare zone")
+		_, _ = cloudflareSyncService.StartSyncDomain(ctx, rep.Domain, false, primitive.NilObjectID, primitive.NilObjectID)
+	}
+	domainService.SetCloudflareDetect(func(domain string) {
+		bg, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		if !cloudflareService.IsEnabled(bg) {
+			return
+		}
+		rep, err := services.LinkCloudflareZone(bg, dnsService, cloudflareService, domain, true, false)
+		if err != nil {
+			log.Warn().Err(err).Str("domain", domain).Msg("could not check whether the zone is served from Cloudflare")
+			return
+		}
+		linkCloudflareZone(context.Background(), rep)
+	})
 	// Resolve the operator's global "Default DNS Provider" setting for create
 	// requests that omit dns_provider (empty → this default → else PowerDNS).
 	domainService.SetDefaultDNSProviderResolver(func() string {
@@ -1078,6 +1103,15 @@ func main() {
 				log.Info().Strs("hosts", rep.Hosts).Int("records", len(rep.Changes)).Int("certs", len(rep.Certs)).
 					Str("cert_backup", rep.CertBackup).Str("record_backup", rep.RecordBackup).Strs("errors", rep.Errors).Msg("old mail.<domain> hosts removed")
 			}
+			if cloudflareService.IsEnabled(ctx) {
+				if reps, err := services.LinkCloudflareZones(ctx, dnsService, cloudflareService, true); err != nil {
+					log.Warn().Err(err).Msg("zones served from Cloudflare: not checked")
+				} else {
+					for i := range reps {
+						linkCloudflareZone(ctx, &reps[i])
+					}
+				}
+			}
 			if n, err := cloudflareService.FixFormerServerRecords(ctx); err != nil {
 				log.Warn().Err(err).Msg("former server records: not all could be checked")
 			} else if n > 0 {
@@ -1088,6 +1122,9 @@ func main() {
 			}
 			if fixed, failed := sslService.RepairBlockedRenewals(ctx); fixed+failed > 0 {
 				log.Info().Int("fixed", fixed).Int("failed", failed).Msg("stuck certificate renewals repaired")
+			}
+			if issued, failed := projectService.IssueMissingCerts(ctx); len(issued)+len(failed) > 0 {
+				log.Info().Strs("issued", issued).Strs("failed", failed).Msg("app domains without a certificate: tried again")
 			}
 		}
 		time.Sleep(5 * time.Minute)
