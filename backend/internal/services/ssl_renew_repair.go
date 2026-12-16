@@ -99,7 +99,7 @@ func lookupNameState(ctx context.Context, name string) nameState {
 	st := nameUnknown
 	for i := 0; i < 3; i++ {
 		cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		addrs, err := publicDNSResolver().LookupHost(cctx, name)
+		addrs, err := publicLookupHost(cctx, name)
 		cancel()
 		if err == nil && len(addrs) > 0 {
 			return nameExists

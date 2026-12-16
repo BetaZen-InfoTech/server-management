@@ -1126,6 +1126,17 @@ func main() {
 			if issued, failed := projectService.IssueMissingCerts(ctx); len(issued)+len(failed) > 0 {
 				log.Info().Strs("issued", issued).Strs("failed", failed).Msg("app domains without a certificate: tried again")
 			}
+			// Sites that call their own API by its public name and that the
+			// owner chose to answer on this server: prove each one again, take
+			// out the ones that no longer pass. Own time budget, so a long
+			// step above cannot cut it short.
+			lctx, lcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			if rep, err := services.RunLoopbackHostsDaily(lctx); err != nil {
+				log.Warn().Err(err).Msg("local answers for self-hosted domains: check failed")
+			} else if rep != nil && (rep.Changed || len(rep.Errors) > 0) {
+				log.Info().Strs("added", rep.Added).Strs("removed", rep.Removed).Strs("errors", rep.Errors).Int("local", len(rep.Mapped)).Msg("local answers for self-hosted domains updated")
+			}
+			lcancel()
 		}
 		time.Sleep(5 * time.Minute)
 		sweep()

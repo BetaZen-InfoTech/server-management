@@ -4,7 +4,7 @@ import api from "@/lib/api";
 import toast from "react-hot-toast";
 import {
   Wrench, RefreshCw, Power, Shield, ShieldOff, Calendar, Plus,
-  Trash2, AlertTriangle, CheckCircle, Clock, Download, Eraser
+  Trash2, AlertTriangle, CheckCircle, Clock, Download, Eraser, Globe
 } from "lucide-react";
 
 interface ScheduledMaintenance {
@@ -18,6 +18,265 @@ interface ScheduledMaintenance {
 
 const inputClass = "w-full px-3 py-2 bg-panel-bg border border-panel-border rounded-lg text-panel-text placeholder-panel-muted/50 focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500 transition-colors text-sm";
 const labelClass = "block text-sm font-medium text-panel-text mb-1";
+
+type LoopbackStatus = "mapped" | "available" | "direct" | "elsewhere" | "not_served_here" | "no_valid_certificate" | "no_public_dns" | "unverified";
+interface LoopbackHost {
+  name: string; status: LoopbackStatus; mapped: boolean; selected?: boolean;
+  used_by?: string[] | null; public_ip?: string; detail?: string;
+}
+interface LoopbackReport {
+  ran_at: string; duration_ms: number; applied: boolean; changed: boolean; checked: number;
+  mapped: string[] | null; added: string[] | null; removed: string[] | null; backup?: string;
+  hosts: LoopbackHost[] | null; errors?: string[] | null;
+}
+interface LoopbackState { enabled: boolean; running: boolean; last?: LoopbackReport | null }
+
+const loopbackChip: Record<LoopbackStatus, { label: string; cls: string }> = {
+  mapped: { label: "Local", cls: "bg-green-500/10 text-green-400" },
+  available: { label: "Can be turned on", cls: "bg-blue-500/10 text-blue-400" },
+  direct: { label: "Already direct", cls: "bg-gray-500/10 text-gray-400" },
+  elsewhere: { label: "Hosted elsewhere", cls: "bg-yellow-500/10 text-yellow-400" },
+  not_served_here: { label: "Not served here", cls: "bg-gray-500/10 text-gray-400" },
+  no_valid_certificate: { label: "No valid certificate", cls: "bg-yellow-500/10 text-yellow-400" },
+  no_public_dns: { label: "No public DNS", cls: "bg-gray-500/10 text-gray-400" },
+  unverified: { label: "Could not verify", cls: "bg-gray-500/10 text-gray-400" },
+};
+
+function LoopbackHostsCard() {
+  const [state, setState] = useState<LoopbackState | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [savingEnabled, setSavingEnabled] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [busyName, setBusyName] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopPolling = () => {
+    if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+  };
+  const load = async (silent = false) => {
+    try {
+      const res = await api.get("/maintenance/loopback-hosts");
+      const d = res.data?.data as LoopbackState;
+      setState(d);
+      if (!d?.running) stopPolling();
+      return d;
+    } catch (err: any) {
+      // Keep polling: one failed read during a run must not leave the card stuck on "Checking...".
+      if (!silent) toast.error(err?.response?.data?.error?.message || "Failed to load local-answer status");
+    }
+  };
+  const startPolling = () => {
+    if (timerRef.current) return;
+    timerRef.current = setInterval(() => { load(true); }, 3000);
+  };
+
+  useEffect(() => {
+    load().then((d) => { if (d?.running) startPolling(); });
+    return stopPolling;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const checkNow = async () => {
+    setStarting(true);
+    try {
+      const res = await api.post("/maintenance/loopback-hosts/run");
+      toast.success(res.data?.data?.started === false ? "A check is already running" : "Check started");
+      setState((s) => (s ? { ...s, running: true } : s));
+      startPolling();
+      load(true);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message || "Failed to start the check");
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const toggleEnabled = async (enabled: boolean) => {
+    setSavingEnabled(true);
+    try {
+      const res = await api.put("/maintenance/loopback-hosts", { enabled });
+      const d = res.data?.data as LoopbackState;
+      if (d) setState(d);
+      toast.success(enabled ? "Turned on: checking now" : "Turned off: local answers removed");
+      if (d?.running) startPolling();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message || "Failed to update setting");
+    } finally {
+      setSavingEnabled(false);
+    }
+  };
+
+  const toggleName = async (h: LoopbackHost) => {
+    // A name that was turned on but dropped out (moved away, certificate gone) is
+    // still chosen and would come back on its own: it can be turned off too.
+    const local = !(h.mapped || h.selected);
+    setBusyName(h.name);
+    try {
+      // The check of one name can take close to a minute when its public route is slow.
+      const res = await api.put("/maintenance/loopback-hosts/names", { names: [h.name], local }, { timeout: 120000 });
+      const d = res.data?.data as { results?: LoopbackHost[]; state?: LoopbackState };
+      if (d?.state) setState(d.state);
+      const r = d?.results?.[0];
+      if (!local) {
+        toast.success(`${h.name} is no longer answered locally`);
+      } else if (r?.mapped) {
+        toast.success(`${h.name} is answered locally now`);
+      } else {
+        const why = r ? (loopbackChip[r.status] || loopbackChip.unverified).label : "Could not verify";
+        toast.error(`${h.name} was not turned on: ${why}${r?.detail ? ` (${r.detail})` : ""}`);
+      }
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message || "Failed to change the name");
+    } finally {
+      setBusyName(null);
+    }
+  };
+
+  const running = !!state?.running;
+  const last = state?.last || null;
+  const hosts = last?.hosts ?? [];
+  const errors = last?.errors ?? [];
+  const mappedCount = (last?.mapped ?? []).length;
+  const added = (last?.added ?? []).length;
+  const removed = (last?.removed ?? []).length;
+  const q = filter.trim().toLowerCase();
+  const availableCount = hosts.filter((h) => h.status === "available").length;
+  // Local first, then the ones that can be turned on (those an app here uses on top), then the rest.
+  const rank = (h: LoopbackHost) =>
+    h.mapped || h.selected ? 0 : h.status === "available" ? ((h.used_by ?? []).length > 0 ? 1 : 2) : 3;
+  const sorted = [...hosts].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  const visible = q ? sorted.filter((h) => h.name.toLowerCase().includes(q)) : sorted;
+
+  return (
+    <Card>
+      <div className="p-5">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex items-start gap-4">
+            <div className="p-3 rounded-xl bg-blue-500/10">
+              <Globe size={24} className="text-blue-400" />
+            </div>
+            <div>
+              <h3 className="text-lg font-semibold text-panel-text">Local answers for self-hosted domains</h3>
+              <p className="text-sm text-panel-muted max-w-2xl">
+                A site on this server that calls its own address (for example its API) through
+                Cloudflare waits seconds for an answer that takes milliseconds on the server itself.
+                Turn a domain on below and every program on this server gets its answer locally.
+                A domain can be turned on only after the panel has proven that its public address
+                ends on this server; that proof is repeated once a day and a domain that no longer
+                passes is taken out.
+              </p>
+              <p className="mt-1 text-xs text-panel-muted max-w-2xl">
+                Turn on a site's own API address. Leave a domain off if other apps on this server
+                send webhooks to it: many apps refuse to deliver to a local address.
+              </p>
+              <label className="mt-3 flex items-center gap-2 text-xs text-panel-muted cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={!!state?.enabled}
+                  disabled={!state || savingEnabled}
+                  onChange={(e) => toggleEnabled(e.target.checked)}
+                  className="accent-blue-500"
+                />
+                <span>On (checked once a day)</span>
+              </label>
+              {state && !state.enabled && (
+                <p className="mt-1 text-xs text-panel-muted max-w-2xl">
+                  Turned off: no domain is answered locally and nothing is written. Your choice of
+                  domains is kept for when you turn this on again.
+                </p>
+              )}
+              <p className="mt-2 text-sm text-panel-text">
+                {!state ? "Loading..." : !last ? "Not checked yet." : (
+                  <>
+                    {mappedCount} answered locally · {availableCount} more can be turned on ·{" "}
+                    {last.checked} checked · last run{" "}
+                    {new Date(last.ran_at).toLocaleString()}
+                    {state.enabled && last.changed && (
+                      <span className="text-panel-muted"> · +{added} added, −{removed} removed</span>
+                    )}
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+          <Button
+            onClick={checkNow}
+            disabled={running || starting}
+            className="shrink-0 flex items-center gap-2 px-4 py-2 bg-blue-600/10 text-blue-400 hover:bg-blue-600/20 border border-blue-600/20 rounded-lg text-sm font-medium transition-colors"
+          >
+            <RefreshCw size={14} className={running || starting ? "animate-spin" : ""} />
+            {running || starting ? "Checking..." : "Check now"}
+          </Button>
+        </div>
+
+        {errors.length > 0 && (
+          <div className="mt-4 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/20 text-xs text-yellow-400 space-y-1">
+            {errors.map((e, i) => (
+              <div key={i} className="flex items-start gap-2">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                <span>{e}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {hosts.length > 0 && (
+          <div className="mt-4">
+            <button
+              onClick={() => setShowDetails((v) => !v)}
+              className="text-xs font-medium text-blue-400 hover:text-blue-300 transition-colors"
+            >
+              {showDetails ? "Hide details" : "Show details"} ({hosts.length})
+            </button>
+            {showDetails && (
+              <div className="mt-2">
+                <input
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  placeholder="Filter by name..."
+                  className={inputClass + " max-w-xs mb-2"}
+                />
+                <div className="max-h-72 overflow-y-auto space-y-1 pr-1">
+                  {visible.map((h) => {
+                    const chip = loopbackChip[h.status] || loopbackChip.unverified;
+                    return (
+                      <div key={h.name} className="flex items-center gap-3 px-3 py-2 bg-panel-bg rounded-lg border border-panel-border">
+                        <span className="text-sm text-panel-text font-mono break-all">{h.name}</span>
+                        <span className={`shrink-0 px-2 py-0.5 rounded-full text-xs font-medium ${chip.cls}`}>{chip.label}</span>
+                        {(h.used_by ?? []).length > 0 && (
+                          <span className="shrink-0 text-xs text-panel-muted">used by {(h.used_by ?? []).join(", ")}</span>
+                        )}
+                        {h.detail && <span className="text-xs text-panel-muted truncate" title={h.detail}>{h.detail}</span>}
+                        {h.selected && !h.mapped && (
+                          <span className="shrink-0 text-xs text-yellow-400">turned on, not passing now</span>
+                        )}
+                        {(h.mapped || h.selected || h.status === "available") && (
+                          <button
+                            onClick={() => toggleName(h)}
+                            disabled={!state?.enabled || running || busyName !== null}
+                            className={`ml-auto shrink-0 px-3 py-1 rounded-lg text-xs font-medium border transition-colors disabled:opacity-50 ${
+                              h.mapped || h.selected
+                                ? "bg-panel-bg text-panel-muted border-panel-border hover:text-panel-text"
+                                : "bg-blue-600/10 text-blue-400 border-blue-600/20 hover:bg-blue-600/20"
+                            }`}
+                          >
+                            {busyName === h.name ? "Checking..." : h.mapped || h.selected ? "Turn off" : "Answer locally"}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {visible.length === 0 && <p className="text-xs text-panel-muted px-1">No matching names.</p>}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
 
 export default function MaintenancePage() {
   const [maintenanceMode, setMaintenanceMode] = useState(false);
@@ -490,6 +749,8 @@ export default function MaintenancePage() {
           </Button>
         </div>
       </Card>
+
+      <LoopbackHostsCard />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Service Management */}

@@ -10100,9 +10100,34 @@ const (
 	//   signs with; Cloudflare had the old server's), and skips a Cloudflare
 	//   name written twice over ("menu.example.com.example.com"), which the
 	//   panel would have read as "menu".
+	//
+	// 3.1.316 — local answers for sites that call their own address. A site on
+	//   this server that calls its own API by the public name goes out through
+	//   Cloudflare and back: measured 2-6 s for a call that takes 1 ms on the
+	//   server (waapiapp.com home page 5-8 s). The remedy, a line in /etc/hosts,
+	//   was a hand-made list that every server move lost.
+	//   - WHM > Maintenance > "Local answers for self-hosted domains" (owner
+	//     only). The panel checks every name nginx serves and shows which can be
+	//     answered locally. A name qualifies only when: nginx here answers it
+	//     over https with a certificate a strict client accepts; its public DNS
+	//     is not already this server; a random test file comes back through
+	//     every public address; and the front page answers with the same status
+	//     over the public route and here. The owner turns each name on; nothing
+	//     is ever turned on automatically, because an app that refuses to send
+	//     webhooks to local addresses can no longer deliver to such a name.
+	//   - Once a day the chosen names are proven again; one that no longer
+	//     passes is taken out. A check that could not be completed keeps the
+	//     name, for at most 7 days without a new proof. The lines /etc/hosts
+	//     already had (bzpanel-loopback block) become the first choice, so the
+	//     upgrade changes nothing by itself. A copy of the old file goes to
+	//     /var/backups/bzpanel; the cloud-init hosts template gets the same
+	//     block. `bzpanel loopback-hosts [--apply] [--add n] [--remove n]`.
+	//   - The panel's own webhook/notification guard and the certificate DNS
+	//     checks now use the public address of such a name. Before, a webhook to
+	//     a name in that block was refused as "non-public address 127.0.0.1".
 	Major = 3
 	Minor = 1
-	Patch = 315
+	Patch = 316
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The

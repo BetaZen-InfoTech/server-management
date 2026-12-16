@@ -184,6 +184,8 @@ func main() {
 		}
 	case "heal-unit-limits", "fix-unit-limits", "raise-fd-limits":
 		err = cmdHealUnitLimits(args)
+	case "loopback-hosts", "local-hosts", "hosts-loopback":
+		err = cmdLoopbackHosts(args)
 	case "default-pages", "error-pages", "apply-error-pages", "welcome-pages":
 		err = cmdDefaultPages()
 	case "-h", "--help", "help":
@@ -229,6 +231,20 @@ Commands:
                              and /var/backups/bzpanel. Only records pointing at this
                              server (or a former one) are touched. The panel also
                              does this once a day. Aliases: retire-mail-hosts.
+  loopback-hosts             Sites on this server that call their own API by its
+                             public name go out through Cloudflare and back
+                             (seconds instead of milliseconds). This lists the
+                             names that can be answered on this server instead
+                             ("available": proven by fetching a test file over
+                             the public route and comparing the site's answer)
+                             and the ones that are turned on ("mapped").
+                             --add <name> turns one on after checking it,
+                             --remove <name> turns it off. --apply checks the
+                             turned-on names again and rewrites the
+                             bzpanel-loopback block of /etc/hosts (a copy of the
+                             old file goes to /var/backups/bzpanel). The panel
+                             does that once a day (WHM > Maintenance). Nothing
+                             is ever turned on automatically.
   heal-mail                  Dedupe /etc/dovecot/users and
                              /etc/postfix/virtual_mailbox_maps so the LAST
                              entry per mailbox (most recent password)
@@ -3701,6 +3717,107 @@ func cmdMailCleanup(args []string) error {
 	fmt.Printf("✓ removed %d record(s); copy saved in %s\n", n, backup)
 	fmt.Println("ℹ Copies already at Cloudflare stay there; delete those in the Cloudflare dashboard.")
 	return err
+}
+
+// cmdLoopbackHosts shows which names of this server can be answered locally
+// instead of through their public route, and turns single names on or off.
+// Needs no database.
+func cmdLoopbackHosts(args []string) error {
+	apply := false
+	var add, remove []string
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--apply":
+			apply = true
+		case (a == "--add" || a == "--remove") && i+1 < len(args):
+			i++
+			if a == "--add" {
+				add = append(add, args[i])
+			} else {
+				remove = append(remove, args[i])
+			}
+		default:
+			return fmt.Errorf("unknown argument %q — usage: bzpanel loopback-hosts [--apply] [--add <name>] [--remove <name>]", a)
+		}
+	}
+	ctx := context.Background()
+	if len(add)+len(remove) > 0 {
+		for _, step := range []struct {
+			names []string
+			local bool
+		}{{remove, false}, {add, true}} {
+			if len(step.names) == 0 {
+				continue
+			}
+			res, err := services.SetLoopbackNames(ctx, step.names, step.local)
+			if err != nil {
+				return fmt.Errorf("loopback-hosts: %w", err)
+			}
+			for _, h := range res {
+				switch {
+				case !step.local:
+					fmt.Printf("  - %s: no longer answered locally\n", h.Name)
+				case h.Mapped:
+					fmt.Printf("  + %s: answered locally now\n", h.Name)
+				default:
+					fmt.Printf("  ! %s: not turned on (%s) %s\n", h.Name, h.Status, h.Detail)
+				}
+			}
+		}
+		return nil
+	}
+	fmt.Println("→ checking every name nginx serves on this server (takes a minute or two)…")
+	rep, err := services.SyncLoopbackHosts(ctx, apply)
+	if err != nil {
+		return fmt.Errorf("loopback-hosts: %w", err)
+	}
+	counts := map[string]int{}
+	for _, h := range rep.Hosts {
+		counts[h.Status]++
+		switch h.Status {
+		case services.LoopbackMapped, services.LoopbackAvailable, services.LoopbackElsewhere, services.LoopbackUnknown:
+			line := fmt.Sprintf("  %-22s %s", h.Status, h.Name)
+			if len(h.UsedBy) > 0 {
+				line += "  [used by: " + strings.Join(h.UsedBy, ", ") + "]"
+			}
+			if h.Detail != "" {
+				line += "  " + h.Detail
+			}
+			fmt.Println(line)
+		}
+	}
+	fmt.Println("─── loopback-hosts summary ───")
+	fmt.Printf("  names checked: %d (%.1fs)\n", rep.Checked, float64(rep.DurationMs)/1000)
+	for _, st := range []string{services.LoopbackMapped, services.LoopbackAvailable, services.LoopbackDirect, services.LoopbackElsewhere, services.LoopbackNotServed, services.LoopbackNoCert, services.LoopbackNoDNS, services.LoopbackUnknown} {
+		fmt.Printf("  %-22s %d\n", st, counts[st])
+	}
+	for _, n := range rep.Added {
+		fmt.Printf("    + %s\n", n)
+	}
+	for _, n := range rep.Removed {
+		fmt.Printf("    - %s\n", n)
+	}
+	for _, e := range rep.Errors {
+		fmt.Printf("  ! %s\n", e)
+	}
+	fmt.Println("  \"available\" names pass every check but are not turned on. Turn one on in")
+	fmt.Println("  WHM > Maintenance, or with: bzpanel loopback-hosts --add <name>")
+	switch {
+	case !apply && rep.Changed:
+		fmt.Println("  Nothing was written. Run with --apply to update /etc/hosts.")
+	case !apply:
+		fmt.Println("  /etc/hosts already has exactly the names that are turned on.")
+	case !rep.Applied && len(rep.Errors) == 0:
+		fmt.Println("  Local answers are turned off in the panel: nothing was written.")
+	case rep.Backup != "":
+		fmt.Printf("  /etc/hosts updated; the old file is at %s\n", rep.Backup)
+	default:
+		fmt.Println("  /etc/hosts needed no change.")
+	}
+	if len(rep.Errors) > 0 {
+		return errors.New("loopback-hosts: finished with errors")
+	}
+	return nil
 }
 
 // cmdHealUnitLimits writes a systemd drop-in raising LimitNOFILE/TasksMax for

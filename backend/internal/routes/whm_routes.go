@@ -777,6 +777,12 @@ func RegisterWHMRoutes(app *fiber.App, cfg *config.Config, db *mongo.Database, h
 	// Raise fd/task ceilings on all deployed app units + nginx (EMFILE-freeze fix).
 	maint.Post("/heal-unit-limits", middleware.RequirePermission("server.manage"), h.Maintenance.HealUnitLimits)
 	maint.Post("/clear-cache", middleware.RequirePermission("server.manage"), h.Maintenance.ClearPanelCache)
+	// Local answers for self-hosted domains: the panel's block in /etc/hosts.
+	// Owner only: it changes name resolution for every program on the server.
+	maint.Get("/loopback-hosts", middleware.RequireRole("vendor_owner"), h.Maintenance.LoopbackHosts)
+	maint.Post("/loopback-hosts/run", middleware.RequireRole("vendor_owner"), h.Maintenance.LoopbackHostsRun)
+	maint.Put("/loopback-hosts", middleware.RequireRole("vendor_owner"), h.Maintenance.LoopbackHostsSet)
+	maint.Put("/loopback-hosts/names", middleware.RequireRole("vendor_owner"), h.Maintenance.LoopbackHostsNames)
 	// One-click panel self-update (runs `bzpanel deploy` in a detached systemd unit).
 	// OWNER-ONLY: replaces the whole control plane (see PanelUpdateApply trust model).
 	maint.Get("/panel-update/check", middleware.RequireRole("vendor_owner"), h.Maintenance.PanelUpdateCheck)

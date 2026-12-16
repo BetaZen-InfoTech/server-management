@@ -43,6 +43,13 @@ func newGuardedHTTPClient(timeout time.Duration) *http.Client {
 				if err != nil {
 					return nil, err
 				}
+				// A site on this server that the panel answers locally
+				// (bzpanel-loopback block in /etc/hosts) resolves to 127.0.0.1.
+				// Use its public addresses, as before that block existed; they
+				// go through the same checks below.
+				if pub := publicAddrsForMapped(ctx, host, ips); len(pub) > 0 {
+					ips = pub
+				}
 				// Reject outright if ANY resolved address is blocked — a host
 				// that resolves to a mix of public + private is suspicious and
 				// not worth racing.

@@ -238,7 +238,7 @@ func (s *SSLService) preflightDNS(ctx context.Context, domain string) (resolvesP
 	const attempts = 3
 	for i := 0; i < attempts; i++ {
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		addrs, err := publicDNSResolver().LookupHost(cctx, domain)
+		addrs, err := publicLookupHost(cctx, domain)
 		cancel()
 		if err == nil && len(addrs) > 0 {
 			if s.serverIP != "" {
