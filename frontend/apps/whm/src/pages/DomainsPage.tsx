@@ -392,6 +392,9 @@ export default function DomainsPage() {
   // operator must set at the registrar + whether that cutover has landed.
   const [pdnsNs, setPdnsNs] = useState<PdnsNsStatus | null>(null);
   const [recheckingPdns, setRecheckingPdns] = useState(false);
+  // Activating Cloudflare for a not-yet-connected (PowerDNS) domain: connect +
+  // enable in one click, straight from the domain drawer.
+  const [activatingCf, setActivatingCf] = useState(false);
 
   useEffect(() => {
     if (!infoTarget) {
@@ -471,6 +474,53 @@ export default function DomainsPage() {
       toast.error(e?.response?.data?.error?.message || "Failed to update DNS provider");
     } finally {
       setTogglingCf(false);
+    }
+  }
+
+  // Activate Cloudflare for a domain that has no Cloudflare zone yet (a domain
+  // still on the panel's own PowerDNS): connect (find/create the Cloudflare
+  // zone, which stamps provider=cloudflare + the assigned nameservers) then
+  // turn the per-domain toggle ON. The Cloudflare card is shown optimistically
+  // from the connect result so the nameservers to set at the registrar always
+  // appear, even if the follow-up live delegation check fails. Only the zone is
+  // created here; the live site keeps resolving through PowerDNS until the
+  // registrar's nameservers point at Cloudflare, and the DNS records are pushed
+  // later by a sync/reconcile once the domain is delegated and active.
+  async function activateCloudflare(domain: string) {
+    const enc = encodeURIComponent(domain);
+    setActivatingCf(true);
+    try {
+      const cr = await api.post(`/cloudflare/zones/${enc}/connect`);
+      const result = cr.data?.data ?? cr.data;
+      await api.post(`/cloudflare/zones/${enc}/enable`);
+      // Connect + enable both succeeded -> the domain is on Cloudflare now. Drop
+      // the PowerDNS card and show the Cloudflare card straight from the connect
+      // result, so the assigned nameservers appear even if the live check below
+      // fails for any reason.
+      setPdnsNs(null);
+      setCfNs({
+        domain,
+        connected: true,
+        zone_status: result?.status,
+        cf_nameservers: result?.nameservers || [],
+        cloudflare_enabled: true,
+        state: String(result?.status || "").toLowerCase() === "active" ? "active" : "nameserver_update_required",
+      });
+      toast.success(result?.created
+        ? "Cloudflare zone created \u2014 set the Cloudflare nameservers shown above at your registrar"
+        : "Connected to Cloudflare \u2014 set the Cloudflare nameservers shown above at your registrar");
+      // Best-effort: refine with a live delegation check. A failure here never
+      // undoes the activation above, so it must not surface an error toast.
+      try {
+        const r = await api.get(`/cloudflare/zones/${enc}/nameserver-status`);
+        setCfNs(r.data?.data ?? r.data);
+      } catch {
+        /* keep the optimistic status set above */
+      }
+    } catch (e: any) {
+      toast.error(e?.response?.data?.error?.message || "Failed to activate Cloudflare");
+    } finally {
+      setActivatingCf(false);
     }
   }
 
@@ -2726,6 +2776,34 @@ export default function DomainsPage() {
                       )}
                     </div>
                   ) : null}
+                </div>
+              )}
+
+              {cfNs && !cfNs.connected && d.domain_type !== "subdomain" && !pdnsNs?.parent_zone && (
+                <div className="rounded-lg border border-blue-500/30 bg-blue-500/5 p-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm text-panel-text inline-flex items-center gap-2">
+                        <Cloud size={14} className="text-blue-400" /> Activate Cloudflare
+                      </div>
+                      <div className="text-xs text-panel-muted mt-0.5">
+                        This domain uses the panel&apos;s own DNS (PowerDNS). Activate Cloudflare to
+                        create its Cloudflare zone and manage DNS through Cloudflare &mdash; needed for
+                        Cloudflare&apos;s SSL / CDN. Your site keeps resolving through PowerDNS until you
+                        point the registrar&apos;s nameservers at the Cloudflare ones shown after activating.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={activatingCf}
+                      onClick={() => activateCloudflare(d.domain)}
+                      title="Create the Cloudflare zone and switch this domain's DNS to Cloudflare"
+                      className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/40 text-sm text-blue-300 hover:bg-blue-500/10 transition-colors disabled:opacity-50"
+                    >
+                      {activatingCf ? <RefreshCw size={14} className="animate-spin" /> : <Cloud size={14} />}
+                      {activatingCf ? "Activating\u2026" : "Activate Cloudflare"}
+                    </button>
+                  </div>
                 </div>
               )}
 

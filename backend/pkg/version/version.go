@@ -10125,9 +10125,23 @@ const (
 	//   - The panel's own webhook/notification guard and the certificate DNS
 	//     checks now use the public address of such a name. Before, a webhook to
 	//     a name in that block was refused as "non-public address 127.0.0.1".
+	//
+	// 3.1.317 — activate Cloudflare for a domain straight from the Domains
+	//   drawer. The WHM Domains detail drawer gains an "Activate Cloudflare"
+	//   button for a domain still on the panel's own DNS (PowerDNS): one click
+	//   finds/creates its Cloudflare zone, turns Cloudflare on for the domain,
+	//   and shows the assigned Cloudflare nameservers to set at the registrar —
+	//   no trip to the separate Cloudflare page. Switching back (Cloudflare →
+	//   PowerDNS) was already the drawer's "Use Cloudflare" toggle.
+	//   - The button only shows when Cloudflare is configured, the domain has no
+	//     zone yet, and it is not a subdomain. Creating the zone changes nothing
+	//     at the registrar and the site keeps resolving through PowerDNS until
+	//     the nameservers are moved; the Cloudflare card is filled from the
+	//     connect result so the nameservers always show even if the follow-up
+	//     live delegation check fails.
 	Major = 3
 	Minor = 1
-	Patch = 316
+	Patch = 317
 )
 
 // Number returns the semantic version as "MAJOR.MINOR.PATCH". The
